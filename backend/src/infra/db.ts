@@ -1,7 +1,7 @@
-import { Kysely, PostgresDialect, Transaction, sql } from 'kysely';
-import { Pool } from 'pg';
+﻿import { Kysely, PostgresDialect, Transaction, sql } from 'kysely';
+import { Pool, type PoolClient } from 'pg';
 
-/** 填肉时用 kysely-codegen 生成 Database 类型替换 any */
+/** Kysely 类型在迁移阶段由 kysely-codegen 生成。 */
 export type Db = Kysely<any>;
 
 export function createDb(url: string): Db {
@@ -14,11 +14,7 @@ export interface TenantCtx {
   studentId?: string;
 }
 
-/**
- * 所有业务查询必须走这个函数：在事务内 set_config(..., true) 等价于 SET LOCAL，
- * 事务结束自动失效，避免连接复用导致租户串号（《技术路径》4.5）。
- * 应用连接账号必须是非属主的 yunling_app，否则 RLS 不生效。
- */
+/** 在事务中设置租户上下文，事务结束后 SET LOCAL 自动失效。 */
 export function withTenant<T>(db: Db, ctx: TenantCtx, fn: (trx: Transaction<any>) => Promise<T>): Promise<T> {
   return db.transaction().execute(async (trx) => {
     await sql`select set_config('app.tenant_id', ${ctx.tenantId}, true)`.execute(trx);
@@ -26,4 +22,23 @@ export function withTenant<T>(db: Db, ctx: TenantCtx, fn: (trx: Transaction<any>
     if (ctx.studentId) await sql`select set_config('app.student_id', ${ctx.studentId}, true)`.execute(trx);
     return fn(trx);
   });
+}
+
+/** pg 驱动仓储使用的等价事务封装，确保 RLS 上下文不会泄漏到连接池。 */
+export async function withTenantConnection<T>(pool: Pool, ctx: TenantCtx, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [ctx.tenantId]);
+    if (ctx.userId) await client.query(`SELECT set_config('app.user_id', $1, true)`, [ctx.userId]);
+    if (ctx.studentId) await client.query(`SELECT set_config('app.student_id', $1, true)`, [ctx.studentId]);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }

@@ -4,8 +4,10 @@ import { Pool, PoolClient } from 'pg';
 import * as jwt from 'jsonwebtoken';
 import { createMock, fixtures, type MockRequest } from '@yunling/contracts/dist/mock';
 import { HeaderNames, matchRoute, Routes, type RouteDef, type Role, type PurposeCode, type RouteName } from '@yunling/contracts';
+import { CheckInCreateReq } from '@yunling/contracts';
 import { config } from '../config';
 import { Problem } from '../common/problem';
+import { CheckInService, type CheckInActor } from '../modules/check-in/check-in.service';
 
 type JsonRecord = Record<string, unknown>;
 type RuntimeRequest = {
@@ -40,9 +42,11 @@ export class RuntimeService implements OnModuleDestroy {
   private readonly mock = createMock();
   private readonly pool = config.databaseUrl ? new Pool({ connectionString: config.databaseUrl, max: 10 }) : null;
   private readonly key = createHash('sha256').update(config.dataEncryptionKey).digest();
+  private readonly checkInService: CheckInService;
   private readonly ready: Promise<void>;
 
   constructor() {
+    this.checkInService = new CheckInService(this.pool, config.dataEncryptionKey);
     this.ready = this.initialize();
   }
 
@@ -59,20 +63,29 @@ export class RuntimeService implements OnModuleDestroy {
     const account = this.accountFromHeader(req.headers[HeaderNames.auth]);
     const token = account ? `mock.${account}` : undefined;
     const purpose = this.header(req.headers[HeaderNames.purpose]);
+    if (name === 'checkInCreate' || name === 'checkInList') {
+      const actor = this.checkInActor(account, purpose);
+      if (name === 'checkInCreate') {
+        const parsed = CheckInCreateReq.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          throw new Problem(422, 'VALIDATION_FAILED', '请求参数不合法', parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
+        }
+        const body = await this.checkInService.create(actor, parsed.data);
+        await this.appendEvent(actor.account, route, name, purpose as PurposeCode | null, params, req.query ?? {}, req.body, body);
+        return { status: 201, body };
+      }
+      const body = await this.checkInService.list(actor, req.query ?? {});
+      return { status: 200, body };
+    }
     const mockReq: MockRequest = { token, purpose, params, query: req.query ?? {}, body: req.body };
     const response = this.mock.call(name, mockReq);
     const eventAccount = account ?? this.accountForRequest(name, req.body) ?? (route.roles === 'public' && route.method !== 'GET' ? 'ops01' : undefined);
 
-    // 打卡记录先由契约 mock 负责业务校验，再以独立表落库；列表把数据库中
-    // 尚未进入当前 mock 状态的记录合并回来，保证重启或事件被清理后仍可读。
-    if (name === 'checkInCreate' && response.status < 300 && eventAccount) {
-      await this.persistCheckIn(eventAccount, req.body, response.body);
-    }
-    if (name === 'checkInList' && response.status < 300 && account) {
-      response.body = await this.mergePersistedCheckIns(account, response.body);
-    }
     if (CONTENT_ROUTES.has(name) && response.status < 300) {
       response.body = await this.decorateContentResponse(name, response.body);
+    }
+    if (name === 'homeGet' && response.status < 300 && account) {
+      response.body = await this.decorateHomeResponse(account, response.body, purpose);
     }
 
     if (AUTH_ROUTES.has(name) && response.status < 300) {
@@ -281,6 +294,23 @@ export class RuntimeService implements OnModuleDestroy {
     } finally {
       client.release();
     }
+  }
+
+  private checkInActor(account: string | undefined, purpose: string | undefined): CheckInActor {
+    const user = fixtures.USERS.find((candidate) => candidate.account === account);
+    if (!user) throw new Problem(401, 'UNAUTHENTICATED', '未登录');
+    if (!user.roles.includes('student' as Role)) throw new Problem(403, 'FORBIDDEN', '当前角色无权访问');
+    if (purpose !== 'PUR-01' || !user.purposes.includes('PUR-01' as PurposeCode)) throw new Problem(403, 'PURPOSE_DENIED', '目的码不允许');
+    return { account: user.account, tenantId: user.tenant_id, userId: user.id, studentId: user.student_id, roles: user.roles, purposes: user.purposes };
+  }
+
+  private async decorateHomeResponse(account: string, body: unknown, purpose: string | undefined) {
+    if (!body || typeof body !== 'object') return body;
+    const user = fixtures.USERS.find((candidate) => candidate.account === account);
+    if (!user?.student_id || purpose !== 'PUR-01') return body;
+    const actor: CheckInActor = { account: user.account, tenantId: user.tenant_id, userId: user.id, studentId: user.student_id, roles: user.roles, purposes: user.purposes };
+    const latest = await this.checkInService.latest(actor);
+    return { ...(body as JsonRecord), today_check_in: latest };
   }
 
   /**
