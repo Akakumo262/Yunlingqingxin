@@ -78,7 +78,7 @@ export class RuntimeService implements OnModuleDestroy {
     const purpose = this.header(req.headers[HeaderNames.purpose]);
     if (['instrumentList', 'assessmentStart', 'assessmentSubmit', 'assessmentReport', 'assessmentHistory', 'assessmentOverview'].includes(name)) {
       const response = await this.assessmentService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
-      if (response.status < 300 && name === 'assessmentSubmit' && account && (response.body as JsonRecord)?.suggest_talk) {
+      if (response.status < 300 && name === 'assessmentSubmit' && account && (response.body as JsonRecord)?.kind === 'screening' && (response.body as JsonRecord)?.suggest_talk && this.assessmentService.consumeNewRuleTrigger(params.id)) {
         // Transitional bridge: the independent assessment rule event is authoritative, while the legacy alert view remains compatible.
         this.mock.call('signalCreate', { token: `mock.${account}`, purpose: 'PUR-02', params: {}, query: {}, body: { source: 'assessment_rule', message: '测评结果提示近期状态偏低，请人工确认' } });
       }
