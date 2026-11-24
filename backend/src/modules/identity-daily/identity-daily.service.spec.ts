@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { IdentityDailyRepository, IdentityDailyService } from './identity-daily.service';
+import { Pool } from 'pg';
 
 test('offline login, activation, consent and passport use independent repository', async () => {
   const s = new IdentityDailyService(new IdentityDailyRepository(null));
@@ -23,13 +24,25 @@ test('guardian binding, privacy and tenant keys are isolated', async () => {
   assert.equal(((await s.handle('me',{params:{},query:{},body:{}},'parent02')).body as any).children.length,1);
   const privacy=(await s.handle('mePrivacy',{params:{},query:{},purpose:'PUR-01'},'student01')).body as any;
   assert.ok(Array.isArray(privacy.access_logs)); assert.equal(JSON.stringify(privacy).includes('李老师'),false);
-  const a = new IdentityDailyRepository(null); const b = new IdentityDailyRepository(null);
-  await a.activate({tenantId:'tenant-a'},'student01'); await a.saveConsent({tenantId:'tenant-a'},'s1','community',false); await a.appendLog({tenantId:'tenant-a'},'s1','班主任','成长状态');
-  assert.equal(await b.isActivated({tenantId:'tenant-b'},'student01'),false); assert.equal((await b.consents({tenantId:'tenant-b'},'s1')).find((x:any)=>x.purpose==='community'),undefined); assert.equal((await b.privacy({tenantId:'tenant-b'},'s1')).length,0);
+  const same = new IdentityDailyRepository(null);
+  await same.activate({tenantId:'tenant-a'},'student01'); await same.saveConsent({tenantId:'tenant-a'},'s1','community',false); await same.appendLog({tenantId:'tenant-a'},'s1','班主任','成长状态');
+  assert.equal(await same.isActivated({tenantId:'tenant-b'},'student01'),false); assert.equal((await same.consents({tenantId:'tenant-a'},'s1')).find((x:any)=>x.purpose==='community')?.granted,false); assert.equal((await same.consents({tenantId:'tenant-b'},'s1')).find((x:any)=>x.purpose==='community')?.granted,true); assert.equal((await same.privacy({tenantId:'tenant-b'},'s1')).length,0);
+});
+
+test('route role boundaries match contracts', async () => {
+  const s = new IdentityDailyService(new IdentityDailyRepository(null));
+  assert.equal((await s.handle('me',{params:{},query:{}},'teacher01')).status,200);
+  assert.equal((await s.handle('me',{params:{},query:{}},'audit01')).status,200);
+  assert.equal((await s.handle('homeGet',{params:{},query:{},purpose:'PUR-01'},'parent01')).status,403);
+  assert.equal((await s.handle('passportGet',{params:{},query:{},purpose:'PUR-01'},'parent01')).status,403);
 });
 
 test('real PostgreSQL migration and RLS assertions run only with DATABASE_URL', {skip:!process.env.DATABASE_URL}, async () => {
-  assert.ok(process.env.DATABASE_URL);
-  const repo = new IdentityDailyRepository(null);
-  assert.equal(await repo.isActivated({tenantId:'tenant-b'},'student02'),false);
+  const pool = new Pool({connectionString:process.env.DATABASE_URL});
+  try {
+    const repo = new IdentityDailyRepository(pool);
+    await repo.activate({tenantId:'tenant-a'},'student02');
+    assert.equal(await repo.isActivated({tenantId:'tenant-a'},'student02'),true);
+    assert.equal(await repo.isActivated({tenantId:'tenant-b'},'student02'),false);
+  } finally { await pool.end(); }
 });
