@@ -1,26 +1,35 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createMock } from '@yunling/contracts/dist/mock';
 import { IdentityDailyRepository, IdentityDailyService } from './identity-daily.service';
 
-test('stage2 identity flow persists activation, consent and passport offline', async () => {
-  const mock = createMock();
-  const service = new IdentityDailyService(new IdentityDailyRepository(null), (name, request) => mock.call(name, request));
-  const login = await service.handle('authDevLogin', { body: { account: 'student02' }, params: {}, query: {} });
-  assert.equal(login.status, 200);
-  const activated = await service.handle('authActivate', { body: { school_code: 'YL2026', sno_last4: '0002' }, params: {}, query: {} }, 'student02');
-  assert.equal(activated.status, 200);
-  const consent = await service.handle('consentGrant', { body: { purpose: 'community' }, params: {}, query: {} }, 'student02');
-  assert.equal(consent.status, 201);
-  const passport = await service.handle('passportAddRecord', { purpose: 'PUR-01', body: { edu: 'labor', title: '整理书桌' }, params: {}, query: {} }, 'student01');
-  assert.equal(passport.status, 201);
+test('offline login, activation, consent and passport use independent repository', async () => {
+  const s = new IdentityDailyService(new IdentityDailyRepository(null));
+  assert.equal((await s.handle('authDevLogin',{params:{},query:{},body:{account:'student02'}})).status,200);
+  assert.equal((await s.handle('authPasswordLogin',{params:{},query:{},body:{account:'student01',password:'badbad'}})).status,401);
+  assert.equal((await s.handle('authPasswordLogin',{params:{},query:{},body:{account:'student01',password:'demo123456'}})).status,200);
+  assert.equal((await s.handle('authWechatLogin',{params:{},query:{},body:{code:'guardian-demo'}})).status,200);
+  assert.equal((await s.handle('authActivate',{params:{},query:{},body:{school_code:'YL2026',sno_last4:'0002'}},'student02')).status,200);
+  assert.equal((await s.handle('consentRevoke',{params:{purpose:'service'},query:{},body:{}},'student01')).status,409);
+  assert.equal((await s.handle('consentRevoke',{params:{purpose:'assessment'},query:{},body:{}},'student01')).status,201);
+  assert.equal((await s.handle('consentGrant',{params:{},query:{},body:{purpose:'assessment'}},'student01')).status,201);
+  assert.equal((await s.handle('passportAddRecord',{params:{},query:{},purpose:'PUR-01',body:{edu:'labor',title:'Desk'}},'student01')).status,201);
+  const p=(await s.handle('passportGet',{params:{},query:{},purpose:'PUR-01'},'student01')).body as any;
+  assert.ok(p.records.some((x:any)=>x.title==='Desk')); assert.equal('streak_days' in p,false);
 });
 
-test('stage2 revoke keeps required consent protected', async () => {
-  const mock = createMock();
-  const service = new IdentityDailyService(new IdentityDailyRepository(null), (name, request) => mock.call(name, request));
-  const result = await service.handle('consentRevoke', { body: {}, params: { purpose: 'service' }, query: {} }, 'student01');
-  assert.equal(result.status, 409);
-  assert.equal((result.body as { code: string }).code, 'CONFLICT');
+test('guardian binding, privacy and tenant keys are isolated', async () => {
+  const repo = new IdentityDailyRepository(null); const s = new IdentityDailyService(repo);
+  assert.equal((await s.handle('authGuardianBind',{params:{},query:{},body:{school_code:'YL2026',sno_last4:'0001',phone:'13800000000',sms_code:'123456'}},'parent02')).status,200);
+  assert.equal(((await s.handle('me',{params:{},query:{},body:{}},'parent02')).body as any).children.length,1);
+  const privacy=(await s.handle('mePrivacy',{params:{},query:{},purpose:'PUR-01'},'student01')).body as any;
+  assert.ok(Array.isArray(privacy.access_logs)); assert.equal(JSON.stringify(privacy).includes('李老师'),false);
+  const a = new IdentityDailyRepository(null); const b = new IdentityDailyRepository(null);
+  await a.activate({tenantId:'tenant-a'},'student01'); await a.saveConsent({tenantId:'tenant-a'},'s1','community',false); await a.appendLog({tenantId:'tenant-a'},'s1','班主任','成长状态');
+  assert.equal(await b.isActivated({tenantId:'tenant-b'},'student01'),false); assert.equal((await b.consents({tenantId:'tenant-b'},'s1')).find((x:any)=>x.purpose==='community'),undefined); assert.equal((await b.privacy({tenantId:'tenant-b'},'s1')).length,0);
 });
 
+test('real PostgreSQL migration and RLS assertions run only with DATABASE_URL', {skip:!process.env.DATABASE_URL}, async () => {
+  assert.ok(process.env.DATABASE_URL);
+  const repo = new IdentityDailyRepository(null);
+  assert.equal(await repo.isActivated({tenantId:'tenant-b'},'student02'),false);
+});

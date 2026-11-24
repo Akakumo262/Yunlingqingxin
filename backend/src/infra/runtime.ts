@@ -7,6 +7,7 @@ import { HeaderNames, matchRoute, Routes, type RouteDef, type Role, type Purpose
 import { CheckInCreateReq } from '@yunling/contracts';
 import { config } from '../config';
 import { Problem } from '../common/problem';
+import { AuditService } from '../common/audit';
 import { CheckInService, type CheckInActor } from '../modules/check-in/check-in.service';
 import { IdentityDailyRepository, IdentityDailyService } from '../modules/identity-daily/identity-daily.service';
 
@@ -53,7 +54,7 @@ export class RuntimeService implements OnModuleDestroy {
 
   constructor() {
     this.checkInService = new CheckInService(this.pool, config.dataEncryptionKey);
-    this.identityDailyService = new IdentityDailyService(new IdentityDailyRepository(this.pool), (name, request) => this.mock.call(name, request));
+    this.identityDailyService = new IdentityDailyService(new IdentityDailyRepository(this.pool), new AuditService(this.pool, config.dataEncryptionKey));
     this.ready = this.initialize();
   }
 
@@ -86,7 +87,36 @@ export class RuntimeService implements OnModuleDestroy {
     }
     if (IDENTITY_DAILY_ROUTES.has(name)) {
       let response = await this.identityDailyService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
-      if (name === 'homeGet' && response.status < 300 && account) response = { ...response, body: await this.decorateHomeResponse(account, response.body, purpose) };
+      if (response.status < 300) {
+        // Transition bridge for modules that still own their in-memory event graph.
+        if (['authActivate', 'authGuardianBind', 'consentGrant', 'consentRevoke', 'passportAddRecord', 'passportUpdate'].includes(name)) {
+          this.mock.call(name, { token: account ? `mock.${account}` : undefined, purpose, params, query: req.query ?? {}, body: req.body });
+        }
+        if (name === 'homeGet' && account) {
+          const legacy = this.mock.call(name, { token: `mock.${account}`, purpose, params, query: req.query ?? {}, body: req.body });
+          response = { ...response, body: { ...(legacy.body as JsonRecord), ...(response.body as JsonRecord), micro_action: (legacy.body as JsonRecord).micro_action, plan: (legacy.body as JsonRecord).plan, activities: (legacy.body as JsonRecord).activities, from_teacher: (legacy.body as JsonRecord).from_teacher } };
+          response = { ...response, body: await this.decorateHomeResponse(account, response.body, purpose) };
+        }
+        if (name === 'guardianSummary' && account) {
+          const legacy = this.mock.call(name, { token: `mock.${account}`, purpose, params, query: req.query ?? {}, body: req.body });
+          response = { ...response, body: { ...(response.body as JsonRecord), ...(legacy.body as JsonRecord), child: (response.body as JsonRecord).child } };
+        }
+        if (name === 'passportGet' && account) {
+          const legacy = this.mock.call(name, { token: `mock.${account}`, purpose, params, query: req.query ?? {}, body: req.body });
+          if (legacy.status < 300 && legacy.body && response.body) {
+            const own = response.body as JsonRecord;
+            const old = legacy.body as JsonRecord;
+            const records = [...(Array.isArray(own.records) ? own.records : [])];
+            for (const item of Array.isArray(old.records) ? old.records : []) if (!records.some((x) => String((x as JsonRecord).id) === String((item as JsonRecord).id))) records.push(item);
+            own.records = records;
+            own.stamps = ['moral', 'intellectual', 'physical', 'aesthetic', 'labor'].map((edu) => ({ edu, count: records.filter((x) => String((x as JsonRecord).edu) === edu).length }));
+          }
+        }
+      }
+      if (response.status < 300 && account && ['studentCard', 'assessmentReport', 'caseGet', 'caseList'].includes(name)) {
+        const sensitiveStudent = String((req.query?.student_id ?? params.id ?? '') || 's1');
+        await this.identityDailyService.recordSensitive(account, name, sensitiveStudent);
+      }
       const eventAccount = account ?? this.accountForRequest(name, req.body) ?? (route.roles === 'public' && route.method !== 'GET' ? 'ops01' : undefined);
       if (AUTH_ROUTES.has(name) && response.status < 300) {
         const body = await this.issueAccessToken(name, req.body, response.body as JsonRecord);
@@ -105,6 +135,10 @@ export class RuntimeService implements OnModuleDestroy {
     }
     if (name === 'homeGet' && response.status < 300 && account) {
       response.body = await this.decorateHomeResponse(account, response.body, purpose);
+    }
+    if (response.status < 300 && account && ['studentCard', 'assessmentReport', 'caseGet', 'caseList'].includes(name)) {
+      const sensitiveStudent = String((req.query?.student_id ?? params.id ?? '') || 's1');
+      await this.identityDailyService.recordSensitive(account, name, sensitiveStudent);
     }
 
     if (AUTH_ROUTES.has(name) && response.status < 300) {

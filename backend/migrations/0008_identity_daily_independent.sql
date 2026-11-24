@@ -1,4 +1,4 @@
-﻿-- Stage 2 identity, consent, privacy and daily domain persistence.
+-- Stage 2 identity, consent, privacy and daily domain persistence.
 CREATE SCHEMA IF NOT EXISTS app_runtime;
 CREATE TABLE IF NOT EXISTS app_runtime.identity_accounts (
   tenant_id TEXT NOT NULL, account TEXT NOT NULL, activated_at TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
