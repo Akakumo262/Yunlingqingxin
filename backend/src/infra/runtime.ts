@@ -10,6 +10,8 @@ import { Problem } from '../common/problem';
 import { AuditService } from '../common/audit';
 import { CheckInService, type CheckInActor } from '../modules/check-in/check-in.service';
 import { IdentityDailyRepository, IdentityDailyService } from '../modules/identity-daily/identity-daily.service';
+import { AssessmentService } from '../modules/assessment/assessment.service';
+import { AssessmentRepository } from '../modules/assessment/assessment.repository';
 
 type JsonRecord = Record<string, unknown>;
 type RuntimeRequest = {
@@ -50,11 +52,14 @@ export class RuntimeService implements OnModuleDestroy {
   private readonly key = createHash('sha256').update(config.dataEncryptionKey).digest();
   private readonly checkInService: CheckInService;
   private readonly identityDailyService: IdentityDailyService;
+  private readonly assessmentService: AssessmentService;
   private readonly ready: Promise<void>;
 
   constructor() {
     this.checkInService = new CheckInService(this.pool, config.dataEncryptionKey);
-    this.identityDailyService = new IdentityDailyService(new IdentityDailyRepository(this.pool), new AuditService(this.pool, config.dataEncryptionKey));
+    const identityRepo = new IdentityDailyRepository(this.pool);
+    this.identityDailyService = new IdentityDailyService(identityRepo, new AuditService(this.pool, config.dataEncryptionKey));
+    this.assessmentService = new AssessmentService(new AssessmentRepository(this.pool, config.dataEncryptionKey), new AuditService(this.pool, config.dataEncryptionKey), async (ctx, sid) => (await identityRepo.consents(ctx, sid)).some((x) => x.purpose === 'assessment' && x.granted));
     this.ready = this.initialize();
   }
 
@@ -71,6 +76,18 @@ export class RuntimeService implements OnModuleDestroy {
     const account = this.accountFromHeader(req.headers[HeaderNames.auth]);
     const token = account ? `mock.${account}` : undefined;
     const purpose = this.header(req.headers[HeaderNames.purpose]);
+    if (['instrumentList', 'assessmentStart', 'assessmentSubmit', 'assessmentReport', 'assessmentHistory', 'assessmentOverview'].includes(name)) {
+      const response = await this.assessmentService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
+      if (response.status < 300 && name === 'assessmentSubmit' && account && (response.body as JsonRecord)?.suggest_talk) {
+        // Transitional bridge: the independent assessment rule event is authoritative, while the legacy alert view remains compatible.
+        this.mock.call('signalCreate', { token: `mock.${account}`, purpose: 'PUR-02', params: {}, query: {}, body: { source: 'assessment_rule', message: '测评结果提示近期状态偏低，请人工确认' } });
+      }
+      if (response.status < 300 && name === 'assessmentReport' && account) {
+        const sensitiveStudent = String((await this.assessmentService.studentIdFor(account, params.id)) ?? 's1');
+        await this.identityDailyService.recordSensitive(account, name, sensitiveStudent);
+      }
+      return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
+    }
     if (name === 'checkInCreate' || name === 'checkInList') {
       const actor = this.checkInActor(account, purpose);
       if (name === 'checkInCreate') {
