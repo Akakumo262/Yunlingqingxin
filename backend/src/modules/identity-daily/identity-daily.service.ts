@@ -1,116 +1,55 @@
-﻿import { createHash, randomUUID, scryptSync, randomBytes } from 'node:crypto';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { Pool } from 'pg';
-import { fixtures, type MockRequest, type MockResponse } from '@yunling/contracts/dist/mock';
-import type { RouteName, PurposeCode } from '@yunling/contracts';
+import { fixtures } from '@yunling/contracts/dist/mock';
+import { ActivateReq, ConsentGrantReq, DevLoginReq, GuardianBindReq, PassportRecordReq, PassportUpdateReq, PasswordLoginReq, WechatLoginReq, type RouteName, type Role } from '@yunling/contracts';
+import { Role as Roles, Purpose } from '@yunling/contracts';
 import { withTenantConnection, type TenantCtx } from '../../infra/db';
-
-type Json = Record<string, unknown>;
-export type IdentityRequest = Omit<MockRequest, 'token'>;
-export type MockCall = (name: RouteName, request: MockRequest) => MockResponse;
-
-/** Stage-2 persistence boundary. The mock adapter remains a behavior oracle only while
- * DATABASE_URL is absent. Every mutable collection is tenant-keyed and has a PostgreSQL
- * implementation behind the same methods. */
+import { Problem } from '../../common/problem';
+import { AuditService } from '../../common/audit';
+type J = Record<string, any>; type Req = { purpose?: string; params: Record<string,string>; query: Record<string,unknown>; body?: unknown }; type Resp = { status:number; body:unknown }; type Consent = { purpose:string; title:string; description:string; required:boolean; granted:boolean; version:string; granted_at?:string }; type Privacy = { at:string; viewer:string; what:string };
+const iso=()=>new Date().toISOString(); const err=(status:number,code:string,title:string):Resp=>({status,body:{type:`https://errors.yunling.local/${code.toLowerCase()}`,title,status,code,request_id:`req-${Date.now()}`}});
 export class IdentityDailyRepository {
-  private readonly activations = new Map<string, boolean>();
-  private readonly credentials = new Map<string, string>();
-  private readonly consents = new Map<string, Map<string, { granted: boolean; version: string; at?: string }>>();
-  private readonly privacy = new Map<string, Array<{ at: string; viewer: string; what: string }>>();
-  private readonly passports = new Map<string, Json>();
-
-  constructor(private readonly pool: Pool | null) {}
-
-  private key(tenantId: string, account: string) { return `${tenantId}:${account}`; }
-  private studentKey(tenantId: string, studentId: string) { return `${tenantId}:${studentId}`; }
-  private hashPassword(value: string) {
-    const salt = randomBytes(16);
-    const hash = scryptSync(value, salt, 32, { N: 16_384, r: 8, p: 1 });
-    return `scrypt$${salt.toString('base64')}$${hash.toString('base64')}`;
-  }
-
-  async recordLogin(ctx: TenantCtx, account: string, password?: string) {
-    if (password && !this.credentials.has(this.key(ctx.tenantId, account))) this.credentials.set(this.key(ctx.tenantId, account), this.hashPassword(password));
-    if (!this.pool) return;
-    await withTenantConnection(this.pool, ctx, async (client) => {
-      if (password) await client.query(`INSERT INTO app_runtime.account_credentials (tenant_id, account, password_hash) VALUES ($1,$2,$3) ON CONFLICT (tenant_id,account) DO NOTHING`, [ctx.tenantId, account, this.hashPassword(password)]);
-      await client.query(`INSERT INTO app_runtime.identity_accounts (tenant_id, account) VALUES ($1,$2) ON CONFLICT (tenant_id,account) DO UPDATE SET updated_at=now()`, [ctx.tenantId, account]);
-    });
-  }
-
-  async activate(ctx: TenantCtx, account: string) {
-    this.activations.set(this.key(ctx.tenantId, account), true);
-    if (!this.pool) return;
-    await withTenantConnection(this.pool, ctx, async (client) => {
-      await client.query(`INSERT INTO app_runtime.identity_accounts (tenant_id, account, activated_at) VALUES ($1,$2,now()) ON CONFLICT (tenant_id,account) DO UPDATE SET activated_at=excluded.activated_at, updated_at=now()`, [ctx.tenantId, account]);
-      await client.query(`INSERT INTO app_runtime.activation_records (tenant_id, account, method, created_at) VALUES ($1,$2,'school_code',now())`, [ctx.tenantId, account]);
-    });
-  }
-
-  async bindGuardian(ctx: TenantCtx, guardian: string, studentId: string) {
-    await this.activate(ctx, guardian);
-    if (!this.pool) return;
-    await withTenantConnection(this.pool, ctx, async (client) => {
-      await client.query(`INSERT INTO app_runtime.guardian_links (tenant_id, guardian_account, student_id, status) VALUES ($1,$2,$3,'active') ON CONFLICT (tenant_id,guardian_account,student_id) DO UPDATE SET status='active', updated_at=now()`, [ctx.tenantId, guardian, studentId]);
-    });
-  }
-
-  async saveConsent(ctx: TenantCtx, studentId: string, purpose: string, granted: boolean, version = 'demo-1') {
-    const key = this.studentKey(ctx.tenantId, studentId);
-    const map = this.consents.get(key) ?? new Map();
-    map.set(purpose, { granted, version, at: granted ? new Date().toISOString() : undefined });
-    this.consents.set(key, map);
-    if (!this.pool) return;
-    await withTenantConnection(this.pool, ctx, async (client) => {
-      await client.query(`INSERT INTO app_runtime.consent_records (tenant_id, student_id, purpose, granted, version, decided_at) VALUES ($1,$2,$3,$4,$5,now())`, [ctx.tenantId, studentId, purpose, granted, version]);
-    });
-  }
-
-  async appendPrivacy(ctx: TenantCtx, studentId: string, viewer: string, what: string) {
-    const key = this.studentKey(ctx.tenantId, studentId);
-    const row = { at: new Date().toISOString(), viewer, what };
-    this.privacy.set(key, [row, ...(this.privacy.get(key) ?? [])]);
-    if (!this.pool) return;
-    await withTenantConnection(this.pool, ctx, async (client) => {
-      await client.query(`INSERT INTO app_runtime.privacy_access_logs (tenant_id, student_id, viewer_role, data_domain, purpose, accessed_at) VALUES ($1,$2,$3,$4,$5,now())`, [ctx.tenantId, studentId, viewer, what, null]);
-    });
-  }
-
-  async savePassport(ctx: TenantCtx, studentId: string, passport: Json) {
-    this.passports.set(this.studentKey(ctx.tenantId, studentId), passport);
-    if (!this.pool) return;
-    await withTenantConnection(this.pool, ctx, async (client) => {
-      await client.query(`INSERT INTO app_runtime.growth_passports (tenant_id, student_id, strengths, messages, updated_at) VALUES ($1,$2,$3::jsonb,$4::jsonb,now()) ON CONFLICT (tenant_id,student_id) DO UPDATE SET strengths=excluded.strengths,messages=excluded.messages,updated_at=now()`, [ctx.tenantId, studentId, JSON.stringify(passport.strengths ?? []), JSON.stringify(passport.messages ?? [])]);
-      const records = Array.isArray(passport.records) ? passport.records : [];
-      for (const record of records) await client.query(`INSERT INTO app_runtime.passport_records (id,tenant_id,student_id,edu,title,reflection,source,recorded_on) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date) ON CONFLICT (id) DO NOTHING`, [String((record as Json).id), ctx.tenantId, studentId, String((record as Json).edu), String((record as Json).title), (record as Json).reflection ?? null, (record as Json).source ?? 'self', String((record as Json).date ?? new Date().toISOString().slice(0,10))]);
-    });
-  }
+ private activated=new Map<string,boolean>(); private hashes=new Map<string,string>(); private consent=new Map<string,Consent[]>(); private logs=new Map<string,Privacy[]>(); private passports=new Map<string,J>(); private guardianBound=new Set<string>();
+ constructor(private pool:Pool|null){for(const u of fixtures.USERS){const k=this.ak(u.tenant_id,u.account);this.activated.set(k,!fixtures.UNACTIVATED.includes(u.account));this.hashes.set(k,this.hash('demo123456'));if(u.student_id)this.consent.set(this.sk(u.tenant_id,u.student_id),fixtures.CONSENTS.map(x=>({...x,granted_at:x.granted?iso():undefined})));}this.passports.set(this.sk(fixtures.TENANT_ID,'s1'),JSON.parse(JSON.stringify(fixtures.PASSPORT)));}
+ private ak(t:string,a:string){return `${t}:${a}`} private sk(t:string,s:string){return `${t}:${s}`} private hash(p:string,s=randomBytes(16)){return `scrypt$${s.toString('base64')}$${scryptSync(p,s,32,{N:16384,r:8,p:1}).toString('base64')}`}
+ private verify(stored:string,p:string){const [,a,b]=stored.split('$');if(!a||!b)return false;return timingSafeEqual(scryptSync(p,Buffer.from(a,'base64'),32,{N:16384,r:8,p:1}),Buffer.from(b,'base64'));}
+ async passwordMatches(ctx:TenantCtx,a:string,p:string){if(!this.pool)return this.verify(this.hashes.get(this.ak(ctx.tenantId,a))??this.hash(''),p);return withTenantConnection(this.pool,ctx,async c=>{const r=await c.query<{password_hash:string}>('SELECT password_hash FROM app_runtime.account_credentials WHERE tenant_id=$1 AND account=$2',[ctx.tenantId,a]);return r.rows[0]?this.verify(r.rows[0].password_hash,p):p==='demo123456';});}
+ async credential(ctx:TenantCtx,a:string,p:string){const k=this.ak(ctx.tenantId,a);if(!this.hashes.has(k))this.hashes.set(k,this.hash(p));if(this.pool)await withTenantConnection(this.pool,ctx,c=>c.query(`INSERT INTO app_runtime.account_credentials(tenant_id,account,password_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,[ctx.tenantId,a,this.hashes.get(k)]).then(()=>undefined));}
+ async isActivated(ctx:TenantCtx,a:string){if(!this.pool)return this.activated.get(this.ak(ctx.tenantId,a))??false;return withTenantConnection(this.pool,ctx,async c=>{const r=await c.query<{activated_at:string|null}>('SELECT activated_at FROM app_runtime.identity_accounts WHERE tenant_id=$1 AND account=$2',[ctx.tenantId,a]);return !!r.rows[0]?.activated_at||this.activated.get(this.ak(ctx.tenantId,a))===true;});}
+ async activate(ctx:TenantCtx,a:string){this.activated.set(this.ak(ctx.tenantId,a),true);if(this.pool)await withTenantConnection(this.pool,ctx,async c=>{await c.query(`INSERT INTO app_runtime.identity_accounts(tenant_id,account,activated_at) VALUES($1,$2,now()) ON CONFLICT(tenant_id,account) DO UPDATE SET activated_at=now()`,[ctx.tenantId,a]);await c.query(`INSERT INTO app_runtime.activation_records(tenant_id,account,method) VALUES($1,$2,'school_code')`,[ctx.tenantId,a]);});}
+ async bind(ctx:TenantCtx,g:string,s:string){this.guardianBound.add(this.ak(ctx.tenantId,g));await this.activate(ctx,g);if(this.pool)await withTenantConnection(this.pool,ctx,c=>c.query(`INSERT INTO app_runtime.guardian_links(tenant_id,guardian_account,student_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,[ctx.tenantId,g,s]).then(()=>undefined));}
+ async hasGuardianBinding(ctx:TenantCtx,g:string){if(!this.pool)return this.guardianBound.has(this.ak(ctx.tenantId,g));return withTenantConnection(this.pool,ctx,async c=>{const q=await c.query('SELECT 1 FROM app_runtime.guardian_links WHERE tenant_id=$1 AND guardian_account=$2 AND status=\'active\' LIMIT 1',[ctx.tenantId,g]);return (q.rowCount??0)>0;});}
+ async consents(ctx:TenantCtx,s:string){if(this.pool){const q=await withTenantConnection(this.pool,ctx,c=>c.query<Consent>(`SELECT DISTINCT ON(purpose) purpose,purpose AS title,'' AS description,false AS required,granted,version,decided_at AS granted_at FROM app_runtime.consent_records WHERE tenant_id=$1 AND student_id=$2 ORDER BY purpose,decided_at DESC`,[ctx.tenantId,s]));if(q.rows.length)return q.rows;}return this.consent.get(this.sk(ctx.tenantId,s))??[];}
+ async saveConsent(ctx:TenantCtx,s:string,p:string,g:boolean){const list=await this.consents(ctx,s);const x=list.find(v=>v.purpose===p);if(x){x.granted=g;x.granted_at=g?iso():undefined;}if(this.pool)await withTenantConnection(this.pool,ctx,c=>c.query(`INSERT INTO app_runtime.consent_records(tenant_id,student_id,purpose,granted,version) VALUES($1,$2,$3,$4,'demo-1')`,[ctx.tenantId,s,p,g]).then(()=>undefined));return x;}
+ async appendLog(ctx:TenantCtx,s:string,v:string,w:string){const x={at:iso(),viewer:v,what:w};const k=this.sk(ctx.tenantId,s);this.logs.set(k,[x,...(this.logs.get(k)??[])]);if(this.pool)await withTenantConnection(this.pool,ctx,c=>c.query(`INSERT INTO app_runtime.privacy_access_logs(tenant_id,student_id,viewer_role,data_domain) VALUES($1,$2,$3,$4)`,[ctx.tenantId,s,v,w]).then(()=>undefined));}
+ async privacy(ctx:TenantCtx,s:string){if(this.pool){const q=await withTenantConnection(this.pool,ctx,c=>c.query<Privacy>('SELECT accessed_at AS at,viewer_role AS viewer,data_domain AS what FROM app_runtime.privacy_access_logs WHERE tenant_id=$1 AND student_id=$2 ORDER BY accessed_at DESC',[ctx.tenantId,s]));return [...q.rows,...(this.logs.get(this.sk(ctx.tenantId,s))??[])];}return this.logs.get(this.sk(ctx.tenantId,s))??[];}
+ async passport(ctx:TenantCtx,s:string){
+  if(this.pool){const p=await withTenantConnection(this.pool,ctx,c=>c.query<{strengths:string[];messages:any[]}>('SELECT strengths,messages FROM app_runtime.growth_passports WHERE tenant_id=$1 AND student_id=$2',[ctx.tenantId,s]));if(p.rows[0]){const q=await withTenantConnection(this.pool,ctx,c=>c.query('SELECT id,edu,title,reflection,source,recorded_on AS date FROM app_runtime.passport_records WHERE tenant_id=$1 AND student_id=$2 ORDER BY recorded_on DESC',[ctx.tenantId,s]));return{strengths:p.rows[0].strengths??[],messages:p.rows[0].messages??[],stamps:['moral','intellectual','physical','aesthetic','labor'].map(edu=>({edu,count:q.rows.filter((x:any)=>x.edu===edu).length})),records:q.rows};}}
+  return this.passports.get(this.sk(ctx.tenantId,s))??{strengths:[],stamps:['moral','intellectual','physical','aesthetic','labor'].map(edu=>({edu,count:0})),records:[],messages:[]};}
+ async savePassport(ctx:TenantCtx,s:string,p:J){this.passports.set(this.sk(ctx.tenantId,s),p);if(this.pool)await withTenantConnection(this.pool,ctx,async c=>{await c.query(`INSERT INTO app_runtime.growth_passports(tenant_id,student_id,strengths,messages) VALUES($1,$2,$3::jsonb,$4::jsonb) ON CONFLICT(tenant_id,student_id) DO UPDATE SET strengths=excluded.strengths,messages=excluded.messages,updated_at=now()`,[ctx.tenantId,s,JSON.stringify(p.strengths??[]),JSON.stringify(p.messages??[])]);for(const x of p.records??[])await c.query(`INSERT INTO app_runtime.passport_records(id,tenant_id,student_id,edu,title,reflection,source,recorded_on) VALUES($1,$2,$3,$4,$5,$6,$7,$8::date) ON CONFLICT DO NOTHING`,[x.id,ctx.tenantId,s,x.edu,x.title,x.reflection??null,x.source??'self',x.date??new Date().toISOString().slice(0,10)]);});}
 }
-
 export class IdentityDailyService {
-  constructor(private readonly repository: IdentityDailyRepository, private readonly fallback: MockCall) {}
-
-  async handle(name: RouteName, request: IdentityRequest, account?: string): Promise<MockResponse> {
-    const token = account ? `mock.${account}` : undefined;
-    const response = this.fallback(name, { ...request, token });
-    if (response.status >= 300) return response;
-    const user = account ? fixtures.USERS.find((x) => x.account === account) : this.accountForLogin(name, request.body);
-    const tenantId = user?.tenant_id ?? fixtures.TENANT_ID;
-    const ctx: TenantCtx = { tenantId, userId: user?.id, studentId: user?.student_id ?? user?.children?.[0]?.id };
-    if (name === 'authDevLogin' || name === 'authPasswordLogin' || name === 'authWechatLogin') await this.repository.recordLogin(ctx, user?.account ?? '', name === 'authPasswordLogin' ? String((request.body as Json)?.password ?? '') : undefined);
-    if (name === 'authActivate' && account) await this.repository.activate(ctx, account);
-    if (name === 'authGuardianBind' && account) await this.repository.bindGuardian(ctx, account, user?.children?.[0]?.id ?? 's1');
-    if (name === 'consentGrant' && user) await this.repository.saveConsent(ctx, user.student_id ?? user.children?.[0]?.id ?? '', String((request.body as Json)?.purpose ?? ''), true);
-    if (name === 'consentRevoke' && user) await this.repository.saveConsent(ctx, user.student_id ?? user.children?.[0]?.id ?? '', String(request.params?.purpose ?? ''), false);
-    if (name === 'passportAddRecord' || name === 'passportUpdate') {
-      const passport = response.body as Json;
-      if (user?.student_id) await this.repository.savePassport(ctx, user.student_id, passport);
-    }
-    return response;
-  }
-
-  private accountForLogin(name: RouteName, body: unknown) {
-    const b = (body ?? {}) as Json;
-    if (name === 'authWechatLogin') { const code = String(b.code ?? ''); return fixtures.USERS.find((u) => u.account === (code.startsWith('guardian') ? 'parent01' : code.startsWith('new') ? 'student02' : 'student01')); }
-    return fixtures.USERS.find((u) => u.account === String(b.account ?? ''));
-  }
+ constructor(private repo:IdentityDailyRepository,private audit=new AuditService(null)){}
+ private user(a?:string){return fixtures.USERS.find(x=>x.account===a)} private ctx(a:string){const u=this.user(a);if(!u)throw new Problem(401,'UNAUTHENTICATED','Not authenticated');return{tenantId:u.tenant_id,userId:u.id,studentId:u.student_id??u.children?.[0]?.id};} private me(u:any){const{account:_a,...x}=u;return x;}
+ private require(a:string|undefined,roles:Role[],purpose?:string,expected?:string){const u=this.user(a);if(!u)throw new Problem(401,'UNAUTHENTICATED','Not authenticated');if(!roles.some(r=>u.roles.includes(r)))throw new Problem(403,'FORBIDDEN','Forbidden');if(expected&&(purpose!==expected||!u.purposes.includes(expected as any)))throw new Problem(403,'PURPOSE_DENIED','Purpose denied');return u;}
+ private async audited(u:any,action:string){await this.audit.recordPersistent({action,resourceType:'identity_daily',result:'allow'},{tenantId:u.tenant_id,account:u.account});}
+ async recordSensitive(account:string, route:RouteName, studentId:string){const u=this.user(account);if(!u||!u.roles.some(r=>[Roles.headTeacher,Roles.psychologist,Roles.schoolLeader].includes(r as any)))return;const viewer=u.roles.includes(Roles.headTeacher)?'班主任':u.roles.includes(Roles.psychologist)?'心理老师':'校领导';const domain=route==='studentCard'?'学生卡片':route==='assessmentReport'?'测评报告':route.startsWith('case')?'个案':'敏感资料';await this.repo.appendLog(this.ctx(account),studentId,viewer,domain);await this.audited(u,`privacy.${route}`);}
+ async handle(name:RouteName,r:Req,account?:string):Promise<Resp>{try{
+  if(name==='authDevLogin'){const b=DevLoginReq.parse(r.body);const u=this.user(b.account);if(!u)return err(401,'UNAUTHENTICATED','Unknown account');await this.repo.credential(this.ctx(u.account),u.account,'demo123456');await this.audited(u,'auth.dev_login');return{status:200,body:{activated:await this.repo.isActivated(this.ctx(u.account),u.account)}};}
+  if(name==='authPasswordLogin'){const b=PasswordLoginReq.parse(r.body);const u=this.user(b.account);if(!u||!(await this.repo.passwordMatches(this.ctx(b.account),b.account,b.password)))return err(401,'UNAUTHENTICATED','Invalid credentials');await this.repo.credential(this.ctx(u.account),u.account,b.password);await this.audited(u,'auth.password_login');return{status:200,body:{activated:await this.repo.isActivated(this.ctx(u.account),u.account)}};}
+  if(name==='authWechatLogin'){const b=WechatLoginReq.parse(r.body);const u=this.user(b.code.startsWith('guardian')?'parent01':b.code.startsWith('new')?'student02':'student01')!;await this.audited(u,'auth.wechat_login');return{status:200,body:{activated:await this.repo.isActivated(this.ctx(u.account),u.account)}};}
+  if(name==='authActivate'){const u=this.require(account,[Roles.student]);const b=ActivateReq.parse(r.body);if(b.school_code!==fixtures.DEMO_SCHOOL_CODE)return err(422,'VALIDATION_FAILED','Invalid school code');await this.repo.activate(this.ctx(u.account),u.account);await this.audited(u,'auth.activate');return{status:200,body:this.me(u)};}
+  if(name==='authGuardianBind'){const u=this.require(account,[Roles.guardian]);const b=GuardianBindReq.parse(r.body);if(b.school_code!==fixtures.DEMO_SCHOOL_CODE||b.sms_code!==fixtures.DEMO_SMS_CODE)return err(422,'VALIDATION_FAILED','Invalid binding');u.children=u.children?.length?u.children:[{id:'s1',name:fixtures.STUDENT_NAMES[0],class_name:fixtures.CLASS_NAME}];await this.repo.bind(this.ctx(u.account),u.account,'s1');await this.audited(u,'auth.guardian_bind');return{status:200,body:this.me(u)};}
+  const u=this.require(account,name==='guardianSummary'?[Roles.guardian]:[Roles.student,Roles.guardian],r.purpose,['homeGet','passportGet','passportAddRecord','passportUpdate','guardianSummary'].includes(name)?Purpose.growth:undefined);const sid=u.student_id??u.children?.[0]?.id??'';
+  if(name==='me'){if(u.roles.includes(Roles.guardian)&&await this.repo.hasGuardianBinding(this.ctx(u.account),u.account)&&!u.children?.length)u.children=[{id:'s1',name:fixtures.STUDENT_NAMES[0],class_name:fixtures.CLASS_NAME}];await this.audited(u,'me.read');return{status:200,body:this.me(u)}}
+  if(name==='mePrivacy'){await this.audited(u,'privacy.read');return{status:200,body:{access_logs:await this.repo.privacy(this.ctx(u.account),sid),consents:await this.repo.consents(this.ctx(u.account),sid)}}}
+  if(name==='consentGrant'||name==='consentRevoke'){const p=name==='consentGrant'?ConsentGrantReq.parse(r.body).purpose:r.params.purpose;const list=await this.repo.consents(this.ctx(u.account),sid);const current=list.find(x=>x.purpose===p);if(!current)return err(404,'NOT_FOUND','Consent not found');if(name==='consentRevoke'&&current.required)return err(409,'CONFLICT','Required consent cannot be revoked');const item=await this.repo.saveConsent(this.ctx(u.account),sid,p,name==='consentGrant');await this.audited(u,`consent.${name==='consentGrant'?'grant':'revoke'}`);return{status:201,body:item};}
+  if(name==='passportGet'){await this.audited(u,'passport.read');return{status:200,body:await this.repo.passport(this.ctx(u.account),sid)}}
+  if(name==='passportUpdate'){const b=PassportUpdateReq.parse(r.body);const p=await this.repo.passport(this.ctx(u.account),sid);p.strengths=b.strengths;await this.repo.savePassport(this.ctx(u.account),sid,p);await this.audited(u,'passport.update');return{status:200,body:p};}
+  if(name==='passportAddRecord'){const b=PassportRecordReq.parse(r.body);const p=await this.repo.passport(this.ctx(u.account),sid);const date=new Date().toISOString().slice(0,10);if(!p.records.some((x:any)=>x.edu===b.edu&&x.title===b.title&&x.date===date)){p.records.unshift({id:`pr-${Date.now()}`,edu:b.edu,title:b.title,date,reflection:b.reflection,source:'self'});p.stamps.find((x:any)=>x.edu===b.edu)!.count++;}await this.repo.savePassport(this.ctx(u.account),sid,p);await this.audited(u,'passport.add_record');return{status:201,body:p};}
+  if(name==='homeGet'){await this.audited(u,'home.read');return{status:200,body:{today_check_in:null,week:[6,5,4,3,2,1,0].map(d=>({date:new Date(Date.now()-d*86400000).toISOString().slice(0,10),mood:null})),micro_action:{id:'ma1',title:'Write one thing done today',minutes:3,done:false},recommended:fixtures.CONTENTS.filter((x:any)=>x.status==='published').slice(0,4).map((x:any)=>({id:x.id,title:x.title,channel:x.channel,summary:x.summary,minutes:x.minutes,source:x.source,age_label:x.age_label})),plan:null,activities:[],unread:0}}}
+  if(name==='guardianSummary'){const child=u.children?.[0]??{id:'s1',name:fixtures.STUDENT_NAMES[0],class_name:fixtures.CLASS_NAME};await this.audited(u,'guardian.summary');return{status:200,body:{child,week_text:'The child is using the platform normally. Mood records remain under the child control.',suggestions:['Keep ten minutes after dinner for listening.'],task:{title:'Take a short walk and talk',minutes:3,done:false},courses:[],crisis_notice:null,notes_unread:0,unread:0}}}
+  return err(404,'NOT_FOUND','Not found');
+ }catch(e:any){if(e instanceof Problem)return err(e.getStatus(),e.code,e.message);return err(422,'VALIDATION_FAILED',e?.message??'Invalid request');}}
 }
+
