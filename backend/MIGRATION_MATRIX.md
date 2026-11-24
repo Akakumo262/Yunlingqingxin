@@ -19,10 +19,10 @@
 | 13 | CoreRoutes | checkInList | GET | `/check-ins` | independent_pg_repo | M1-check-in 独立仓储 |
 | 14 | CoreRoutes | passportGet | GET | `/passport` | independent_pg_repo | M2+ 分模块迁移 |
 | 15 | CoreRoutes | guardianSummary | GET | `/guardian/summary` | independent_pg_repo | M2+ 分模块迁移 |
-| 16 | CoreRoutes | instrumentList | GET | `/assessments` | mock_fallback | M2+ 分模块迁移 |
-| 17 | CoreRoutes | assessmentStart | POST | `/assessment-sessions` | mock_fallback | M2+ 分模块迁移 |
-| 18 | CoreRoutes | assessmentSubmit | POST | `/assessment-sessions/:id/submit` | mock_fallback | M2+ 分模块迁移 |
-| 19 | CoreRoutes | assessmentReport | GET | `/assessment-sessions/:id/report` | mock_fallback | M2+ 分模块迁移 |
+| 16 | CoreRoutes | instrumentList | GET | `/assessments` | independent_pg_repo | M3-assessment 独立仓储 |
+| 17 | CoreRoutes | assessmentStart | POST | `/assessment-sessions` | independent_pg_repo | M3-assessment 独立仓储 |
+| 18 | CoreRoutes | assessmentSubmit | POST | `/assessment-sessions/:id/submit` | independent_pg_repo | M3-assessment 独立仓储 |
+| 19 | CoreRoutes | assessmentReport | GET | `/assessment-sessions/:id/report` | independent_pg_repo | M3-assessment 独立仓储 |
 | 20 | CoreRoutes | signalCreate | POST | `/signals` | mock_fallback | M2+ 分模块迁移 |
 | 21 | CoreRoutes | alertList | GET | `/alerts` | mock_fallback | M2+ 分模块迁移 |
 | 22 | CoreRoutes | alertAck | POST | `/alerts/:id/ack` | mock_fallback | M2+ 分模块迁移 |
@@ -103,8 +103,8 @@
 | 97 | MoreRoutes | classPushList | GET | `/classes/:id/pushes` | mock_fallback | M2+ 分模块迁移 |
 | 98 | MoreRoutes | followUps | GET | `/follow-ups` | mock_fallback | M2+ 分模块迁移 |
 | 99 | MoreRoutes | guardianTaskDone | POST | `/guardian/tasks/done` | mock_fallback | M2+ 分模块迁移 |
-| 100 | MoreRoutes | assessmentHistory | GET | `/assessment-sessions` | mock_fallback | M2+ 分模块迁移 |
-| 101 | MoreRoutes | assessmentOverview | GET | `/assessments/overview` | mock_fallback | M2+ 分模块迁移 |
+| 100 | MoreRoutes | assessmentHistory | GET | `/assessment-sessions` | independent_pg_repo | M3-assessment 独立仓储 |
+| 101 | MoreRoutes | assessmentOverview | GET | `/assessments/overview` | independent_pg_repo | M3-assessment 独立仓储 |
 | 102 | MoreRoutes | riskRuleList | GET | `/risk-rules` | mock_fallback | M2+ 分模块迁移 |
 | 103 | MoreRoutes | riskRuleUpdate | PATCH | `/risk-rules/:id` | mock_fallback | M2+ 分模块迁移 |
 | 104 | MoreRoutes | rosterPreview | POST | `/orgs/import/preview` | mock_fallback | M2+ 分模块迁移 |

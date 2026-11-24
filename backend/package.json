@@ -12,7 +12,8 @@
     "reset": "node scripts/reset-runtime.cjs",
     "security:test": "node scripts/security-check.cjs",
     "test:check-in": "npm.cmd run build && node --test dist/modules/check-in/check-in.service.spec.js",
-    "test:identity-daily": "npm.cmd run build && node --test dist/modules/identity-daily/identity-daily.service.spec.js"
+    "test:identity-daily": "npm.cmd run build && node --test dist/modules/identity-daily/identity-daily.service.spec.js",
+    "test:assessment": "npm.cmd run build && node --test dist/modules/assessment/assessment.service.spec.js"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.0",
