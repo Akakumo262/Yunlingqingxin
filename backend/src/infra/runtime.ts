@@ -12,6 +12,8 @@ import { CheckInService, type CheckInActor } from '../modules/check-in/check-in.
 import { IdentityDailyRepository, IdentityDailyService } from '../modules/identity-daily/identity-daily.service';
 import { AssessmentService } from '../modules/assessment/assessment.service';
 import { AssessmentRepository } from '../modules/assessment/assessment.repository';
+import { SafetyAlertsRepository } from '../modules/safety-alerts/safety-alerts.repository';
+import { SafetyAlertsService } from '../modules/safety-alerts/safety-alerts.service';
 
 type JsonRecord = Record<string, unknown>;
 type RuntimeRequest = {
@@ -53,6 +55,8 @@ export class RuntimeService implements OnModuleDestroy {
   private readonly checkInService: CheckInService;
   private readonly identityDailyService: IdentityDailyService;
   private readonly assessmentService: AssessmentService;
+  private readonly safetyAlertsService: SafetyAlertsService;
+  private readonly safetyAlertCompatIds = new Map<string, string>();
   private readonly ready: Promise<void>;
 
   constructor() {
@@ -60,10 +64,12 @@ export class RuntimeService implements OnModuleDestroy {
     const identityRepo = new IdentityDailyRepository(this.pool);
     this.identityDailyService = new IdentityDailyService(identityRepo, new AuditService(this.pool, config.dataEncryptionKey));
     this.assessmentService = new AssessmentService(new AssessmentRepository(this.pool, config.dataEncryptionKey), new AuditService(this.pool, config.dataEncryptionKey), async (ctx, sid) => (await identityRepo.consents(ctx, sid)).some((x) => x.purpose === 'assessment' && x.granted));
+    this.safetyAlertsService = new SafetyAlertsService(new SafetyAlertsRepository(this.pool, config.dataEncryptionKey), new AuditService(this.pool, config.dataEncryptionKey));
     this.ready = this.initialize();
   }
 
   async onModuleDestroy() {
+    this.safetyAlertsService.stop();
     await this.pool?.end();
   }
 
@@ -80,12 +86,29 @@ export class RuntimeService implements OnModuleDestroy {
       const response = await this.assessmentService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
       if (response.status < 300 && name === 'assessmentSubmit' && account && (response.body as JsonRecord)?.kind === 'screening' && (response.body as JsonRecord)?.suggest_talk && this.assessmentService.consumeNewRuleTrigger(params.id)) {
         // Transitional bridge: the independent assessment rule event is authoritative, while the legacy alert view remains compatible.
-        this.mock.call('signalCreate', { token: `mock.${account}`, purpose: 'PUR-02', params: {}, query: {}, body: { source: 'assessment_rule', message: '测评结果提示近期状态偏低，请人工确认' } });
+        await this.safetyAlertsService.handle('signalCreate', { purpose: 'PUR-02', params: {}, query: {}, body: { source: 'assessment_rule', message: '测评结果提示近期状态偏低', student_id: fixtures.USERS.find((x) => x.account === account)?.student_id } }, account);
       }
       if (response.status < 300 && name === 'assessmentReport' && account) {
         const sensitiveStudent = String((await this.assessmentService.studentIdFor(account, params.id)) ?? 's1');
         await this.identityDailyService.recordSensitive(account, name, sensitiveStudent);
       }
+      return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
+    }
+    const safetyRoutes = new Set<RouteName>(['signalCreate', 'alertList', 'alertAck', 'alertEscalate', 'alertDismiss', 'observationCreate', 'classBoard', 'studentCard', 'talkScripts', 'helpRequests', 'riskRuleList', 'riskRuleUpdate']);
+    if (safetyRoutes.has(name)) {
+      const response = await this.safetyAlertsService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
+      if (response.status < 300 && name === 'signalCreate' && account) {
+        // Transition bridge for legacy guardian summaries and notices while their module is still mock-backed.
+        const legacy = this.mock.call(name, { token: `mock.${account}`, purpose, params, query: req.query ?? {}, body: req.body });
+        const safetyAlertId = String((response.body as JsonRecord)?.alert_id ?? '');
+        const legacyAlertId = String((legacy.body as JsonRecord)?.alert_id ?? '');
+        if (safetyAlertId && legacyAlertId) this.safetyAlertCompatIds.set(safetyAlertId, legacyAlertId);
+      }
+      if (response.status < 300 && account && ['alertAck', 'alertEscalate', 'alertDismiss'].includes(name)) {
+        const legacyId = this.safetyAlertCompatIds.get(params.id);
+        if (legacyId) this.mock.call(name, { token: `mock.${account}`, purpose, params: { ...params, id: legacyId }, query: req.query ?? {}, body: req.body });
+      }
+      if (response.status < 300 && account && name === 'studentCard') await this.identityDailyService.recordSensitive(account, name, params.id || 's1');
       return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
     }
     if (name === 'checkInCreate' || name === 'checkInList') {
@@ -145,6 +168,9 @@ export class RuntimeService implements OnModuleDestroy {
     }
     const mockReq: MockRequest = { token, purpose, params, query: req.query ?? {}, body: req.body };
     const response = this.mock.call(name, mockReq);
+    if (name === 'aiChat' && response.status < 300 && account && (response.body as JsonRecord)?.kind === 'crisis') {
+      await this.safetyAlertsService.handle('signalCreate', { purpose: 'PUR-02', params: {}, query: {}, body: { source: 'ai_guardrail', message: 'AI 安全表达触发提醒', student_id: fixtures.USERS.find((x) => x.account === account)?.student_id } }, account);
+    }
     const eventAccount = account ?? this.accountForRequest(name, req.body) ?? (route.roles === 'public' && route.method !== 'GET' ? 'ops01' : undefined);
 
     if (CONTENT_ROUTES.has(name) && response.status < 300) {
