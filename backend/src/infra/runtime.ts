@@ -8,6 +8,7 @@ import { CheckInCreateReq } from '@yunling/contracts';
 import { config } from '../config';
 import { Problem } from '../common/problem';
 import { CheckInService, type CheckInActor } from '../modules/check-in/check-in.service';
+import { IdentityDailyRepository, IdentityDailyService } from '../modules/identity-daily/identity-daily.service';
 
 type JsonRecord = Record<string, unknown>;
 type RuntimeRequest = {
@@ -26,6 +27,10 @@ type Claims = jwt.JwtPayload & {
 };
 
 const AUTH_ROUTES = new Set<RouteName>(['authDevLogin', 'authPasswordLogin', 'authWechatLogin']);
+const IDENTITY_DAILY_ROUTES = new Set<RouteName>([
+  'authDevLogin', 'authWechatLogin', 'authPasswordLogin', 'authActivate', 'authGuardianBind', 'me',
+  'consentGrant', 'consentRevoke', 'mePrivacy', 'homeGet', 'passportGet', 'passportAddRecord', 'passportUpdate', 'guardianSummary',
+]);
 const CONTENT_ROUTES = new Set<RouteName>(['contentFeed', 'contentGet', 'contentCreate', 'contentReviewQueue', 'contentAdminList', 'searchAll']);
 const JSON_NULL = JSON.stringify(null);
 
@@ -43,10 +48,12 @@ export class RuntimeService implements OnModuleDestroy {
   private readonly pool = config.databaseUrl ? new Pool({ connectionString: config.databaseUrl, max: 10 }) : null;
   private readonly key = createHash('sha256').update(config.dataEncryptionKey).digest();
   private readonly checkInService: CheckInService;
+  private readonly identityDailyService: IdentityDailyService;
   private readonly ready: Promise<void>;
 
   constructor() {
     this.checkInService = new CheckInService(this.pool, config.dataEncryptionKey);
+    this.identityDailyService = new IdentityDailyService(new IdentityDailyRepository(this.pool), (name, request) => this.mock.call(name, request));
     this.ready = this.initialize();
   }
 
@@ -76,6 +83,18 @@ export class RuntimeService implements OnModuleDestroy {
       }
       const body = await this.checkInService.list(actor, req.query ?? {});
       return { status: 200, body };
+    }
+    if (IDENTITY_DAILY_ROUTES.has(name)) {
+      let response = await this.identityDailyService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
+      if (name === 'homeGet' && response.status < 300 && account) response = { ...response, body: await this.decorateHomeResponse(account, response.body, purpose) };
+      const eventAccount = account ?? this.accountForRequest(name, req.body) ?? (route.roles === 'public' && route.method !== 'GET' ? 'ops01' : undefined);
+      if (AUTH_ROUTES.has(name) && response.status < 300) {
+        const body = await this.issueAccessToken(name, req.body, response.body as JsonRecord);
+        if (eventAccount) await this.appendEvent(eventAccount, route, name, purpose as PurposeCode | null, params, req.query ?? {}, req.body, body);
+        return { status: response.status, body };
+      }
+      if (response.status < 300 && route.method !== 'GET' && eventAccount) await this.appendEvent(eventAccount, route, name, purpose as PurposeCode | null, params, req.query ?? {}, req.body, response.body);
+      return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
     }
     const mockReq: MockRequest = { token, purpose, params, query: req.query ?? {}, body: req.body };
     const response = this.mock.call(name, mockReq);

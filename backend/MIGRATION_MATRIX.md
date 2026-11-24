@@ -5,20 +5,20 @@
 | # | 分组 | 路由名 | HTTP 方法 | 路径 | 当前状态 | 所属迁移阶段 |
 |---:|---|---|---|---|---|---|
 | 1 | CoreRoutes | health | GET | `/health` | partial_pg | M0-运行基座 |
-| 2 | CoreRoutes | authDevLogin | POST | `/auth/dev-login` | mock_fallback | M2+ 分模块迁移 |
-| 3 | CoreRoutes | authWechatLogin | POST | `/auth/wechat/login` | mock_fallback | M2+ 分模块迁移 |
-| 4 | CoreRoutes | authPasswordLogin | POST | `/auth/password/login` | mock_fallback | M2+ 分模块迁移 |
-| 5 | CoreRoutes | authActivate | POST | `/auth/activate` | mock_fallback | M2+ 分模块迁移 |
-| 6 | CoreRoutes | authGuardianBind | POST | `/auth/guardian/bind` | mock_fallback | M2+ 分模块迁移 |
-| 7 | CoreRoutes | me | GET | `/me` | mock_fallback | M2+ 分模块迁移 |
-| 8 | CoreRoutes | mePrivacy | GET | `/me/privacy` | mock_fallback | M2+ 分模块迁移 |
-| 9 | CoreRoutes | consentGrant | POST | `/consents` | mock_fallback | M2+ 分模块迁移 |
-| 10 | CoreRoutes | consentRevoke | DELETE | `/consents/:purpose` | mock_fallback | M2+ 分模块迁移 |
-| 11 | CoreRoutes | homeGet | GET | `/home` | mock_fallback | M2+ 分模块迁移 |
+| 2 | CoreRoutes | authDevLogin | POST | `/auth/dev-login` | independent_pg_repo | M2+ 分模块迁移 |
+| 3 | CoreRoutes | authWechatLogin | POST | `/auth/wechat/login` | independent_pg_repo | M2+ 分模块迁移 |
+| 4 | CoreRoutes | authPasswordLogin | POST | `/auth/password/login` | independent_pg_repo | M2+ 分模块迁移 |
+| 5 | CoreRoutes | authActivate | POST | `/auth/activate` | independent_pg_repo | M2+ 分模块迁移 |
+| 6 | CoreRoutes | authGuardianBind | POST | `/auth/guardian/bind` | independent_pg_repo | M2+ 分模块迁移 |
+| 7 | CoreRoutes | me | GET | `/me` | independent_pg_repo | M2+ 分模块迁移 |
+| 8 | CoreRoutes | mePrivacy | GET | `/me/privacy` | independent_pg_repo | M2+ 分模块迁移 |
+| 9 | CoreRoutes | consentGrant | POST | `/consents` | independent_pg_repo | M2+ 分模块迁移 |
+| 10 | CoreRoutes | consentRevoke | DELETE | `/consents/:purpose` | independent_pg_repo | M2+ 分模块迁移 |
+| 11 | CoreRoutes | homeGet | GET | `/home` | independent_pg_repo | M2+ 分模块迁移 |
 | 12 | CoreRoutes | checkInCreate | POST | `/check-ins` | independent_pg_repo | M1-check-in 独立仓储 |
 | 13 | CoreRoutes | checkInList | GET | `/check-ins` | independent_pg_repo | M1-check-in 独立仓储 |
-| 14 | CoreRoutes | passportGet | GET | `/passport` | mock_fallback | M2+ 分模块迁移 |
-| 15 | CoreRoutes | guardianSummary | GET | `/guardian/summary` | mock_fallback | M2+ 分模块迁移 |
+| 14 | CoreRoutes | passportGet | GET | `/passport` | independent_pg_repo | M2+ 分模块迁移 |
+| 15 | CoreRoutes | guardianSummary | GET | `/guardian/summary` | independent_pg_repo | M2+ 分模块迁移 |
 | 16 | CoreRoutes | instrumentList | GET | `/assessments` | mock_fallback | M2+ 分模块迁移 |
 | 17 | CoreRoutes | assessmentStart | POST | `/assessment-sessions` | mock_fallback | M2+ 分模块迁移 |
 | 18 | CoreRoutes | assessmentSubmit | POST | `/assessment-sessions/:id/submit` | mock_fallback | M2+ 分模块迁移 |
@@ -85,8 +85,8 @@
 | 79 | MoreRoutes | activityCreate | POST | `/activities` | mock_fallback | M2+ 分模块迁移 |
 | 80 | MoreRoutes | activityRoster | GET | `/activities/:id/roster` | mock_fallback | M2+ 分模块迁移 |
 | 81 | MoreRoutes | activityWitness | POST | `/activities/:id/witness` | mock_fallback | M2+ 分模块迁移 |
-| 82 | MoreRoutes | passportAddRecord | POST | `/passport/records` | mock_fallback | M2+ 分模块迁移 |
-| 83 | MoreRoutes | passportUpdate | PATCH | `/passport` | mock_fallback | M2+ 分模块迁移 |
+| 82 | MoreRoutes | passportAddRecord | POST | `/passport/records` | independent_pg_repo | M2+ 分模块迁移 |
+| 83 | MoreRoutes | passportUpdate | PATCH | `/passport` | independent_pg_repo | M2+ 分模块迁移 |
 | 84 | MoreRoutes | noticeList | GET | `/notifications` | mock_fallback | M2+ 分模块迁移 |
 | 85 | MoreRoutes | noticeRead | POST | `/notifications/:id/read` | mock_fallback | M2+ 分模块迁移 |
 | 86 | MoreRoutes | noticeReadAll | POST | `/notifications/read-all` | mock_fallback | M2+ 分模块迁移 |
