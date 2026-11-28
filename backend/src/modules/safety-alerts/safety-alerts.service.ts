@@ -288,15 +288,22 @@ export class SafetyAlertsService implements OnModuleDestroy {
     return alert;
   }
 
-  async markAlertConverted(ctx: TenantCtx, alertId: string | undefined, caseId?: string): Promise<void> {
-    if (!alertId) return;
-    const row = await this.repo.findAlert(ctx, alertId);
-    if (!row || row.status === 'dismissed' || row.status === 'converted') return;
-    await this.repo.transitionAlert(ctx, row, {
-      allowedStatuses: ['open', 'acked', 'escalated'],
-      status: 'converted',
-      caseId,
-    });
+  async findAlert(ctx: TenantCtx, alertId: string): Promise<AlertRow | null> {
+    return this.repo.findAlert(ctx, alertId);
+  }
+
+  async markAlertConverted(
+    ctx: TenantCtx,
+    alertId: string | undefined,
+    studentId: string,
+    caseId: string,
+  ): Promise<AlertRow | null> {
+    if (!alertId) return null;
+    const updated = await this.repo.convertAlertForCase(ctx, alertId, studentId, caseId);
+    if (!updated) {
+      throw new Problem(409, 'CONFLICT', '关联的提醒状态已变更或与个案学生不匹配，无法转换');
+    }
+    return updated;
   }
 
   async handle(name: string, req: Req, account?: string, tenantId = fixtures.TENANT_ID): Promise<Resp> {

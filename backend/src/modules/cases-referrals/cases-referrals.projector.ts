@@ -115,10 +115,10 @@ export function projectTimelineEntry(
   options: { hasBreakGlass?: boolean } = {},
 ): CaseDetail['timeline'][number] {
   const isPsychologist = viewer.roles.includes(Role.psychologist);
-  const isHeadTeacherRestricted = viewer.roles.includes(Role.headTeacher) && !isPsychologist && !options.hasBreakGlass;
+  const isRestrictedViewer = !isPsychologist && !options.hasBreakGlass;
 
   let shouldRedactNote = false;
-  if (isHeadTeacherRestricted && entry.type === 'intervention') {
+  if (isRestrictedViewer && entry.type === 'intervention') {
     const authoredBySelf = entry.actor_id ? entry.actor_id === viewer.id : entry.actor_name === viewer.name;
     if (entry.actor_role === Role.psychologist || !authoredBySelf) {
       shouldRedactNote = true;
