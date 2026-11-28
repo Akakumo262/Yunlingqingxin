@@ -46,6 +46,7 @@ export interface AlertRow {
   acked_by?: string | null;
   acked_at?: string | null;
   upgraded_at?: string | null;
+  case_id?: string | null;
 }
 
 export interface DeliveryRow {
@@ -349,6 +350,7 @@ export class SafetyAlertsRepository {
       upgraded_at: row.upgraded_at ? new Date(row.upgraded_at).toISOString() : undefined,
       contact_target: row.contact_target ?? undefined,
       acked_by: row.acked_by ?? undefined,
+      ...(row.case_id ? { case_id: row.case_id } : {}),
     };
   }
 
@@ -391,6 +393,7 @@ export class SafetyAlertsRepository {
       ackedAt?: string;
       dismissedReason?: string;
       upgradedAt?: string;
+      caseId?: string;
     },
   ): Promise<AlertRow | null> {
     const dismissedEnc =
@@ -412,6 +415,7 @@ export class SafetyAlertsRepository {
       if (patch.ackedBy !== undefined) current.acked_by = patch.ackedBy;
       if (patch.ackedAt !== undefined) current.acked_at = patch.ackedAt;
       if (patch.upgradedAt !== undefined) current.upgraded_at = patch.upgradedAt;
+      if (patch.caseId !== undefined) current.case_id = patch.caseId;
       if (dismissedEnc) {
         current.dismissed_reason_ciphertext = dismissedEnc.ciphertext;
         current.dismissed_reason_iv = dismissedEnc.iv;
@@ -430,7 +434,8 @@ export class SafetyAlertsRepository {
                 dismissed_reason_ciphertext = COALESCE($8, dismissed_reason_ciphertext),
                 dismissed_reason_iv = COALESCE($9, dismissed_reason_iv),
                 dismissed_reason_tag = COALESCE($10, dismissed_reason_tag),
-                upgraded_at = COALESCE($11::timestamptz, upgraded_at)
+                upgraded_at = COALESCE($11::timestamptz, upgraded_at),
+                case_id = COALESCE($12, case_id)
           WHERE tenant_id = $1 AND id = $2 AND status = ANY($3::text[])
           RETURNING *`,
         [
@@ -445,6 +450,7 @@ export class SafetyAlertsRepository {
           dismissedEnc?.iv ?? null,
           dismissedEnc?.tag ?? null,
           patch.upgradedAt ?? null,
+          patch.caseId ?? null,
         ],
       );
       if (!r.rows[0]) return null;

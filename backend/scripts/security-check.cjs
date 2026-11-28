@@ -79,6 +79,9 @@ async function expectPgDenied(fn, label) {
       'app_runtime.safety_signals',
       'app_runtime.safety_alerts',
       'app_runtime.safety_supervisions',
+      'app_runtime.cases',
+      'app_runtime.case_interventions',
+      'app_runtime.case_referrals',
       'app_runtime.directory_orgs',
       'app_runtime.directory_users',
       'app_runtime.directory_students',
@@ -106,7 +109,7 @@ async function expectPgDenied(fn, label) {
     }
 
     // 3. 校验复合主键与敏感字段密文三元组（零明文列）
-    for (const tbl of ['passport_records', 'check_ins', 'audit_events', 'assessment_sessions']) {
+    for (const tbl of ['passport_records', 'check_ins', 'audit_events', 'assessment_sessions', 'cases', 'case_interventions', 'case_referrals']) {
       const pkRes = await ownerPool.query(`
         SELECT array_agg(a.attname::text ORDER BY u.ord) AS cols
         FROM pg_constraint con
@@ -126,6 +129,9 @@ async function expectPgDenied(fn, label) {
           OR (table_name = 'safety_signals' AND column_name = 'message')
           OR (table_name = 'safety_alerts' AND column_name IN ('reason', 'dismissed_reason'))
           OR (table_name = 'passport_records' AND column_name = 'reflection')
+          OR (table_name = 'cases' AND column_name IN ('summary', 'plan', 'close_summary'))
+          OR (table_name = 'case_interventions' AND column_name = 'note')
+          OR (table_name = 'case_referrals' AND column_name IN ('package', 'reason', 'assessment_summary', 'feedback', 'advice'))
         )
     `);
     assert.equal(forbiddenPlainCols.rowCount, 0, `发现未清除的敏感明文列：${JSON.stringify(forbiddenPlainCols.rows)}`);
@@ -135,6 +141,8 @@ async function expectPgDenied(fn, label) {
     try {
       assert.equal((await bareClient.query(`SELECT * FROM app_runtime.safety_rules`)).rowCount, 0, '无 GUC 裸查 safety_rules 必须返回 0 行');
       assert.equal((await bareClient.query(`SELECT * FROM app_runtime.directory_users`)).rowCount, 0, '无 GUC 裸查 directory_users 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.cases`)).rowCount, 0, '无 GUC 裸查 cases 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.case_referrals`)).rowCount, 0, '无 GUC 裸查 case_referrals 必须返回 0 行');
       assert.equal((await bareClient.query(`SELECT * FROM iam.tenant`)).rowCount, 0, '无 GUC 裸查 iam.tenant 必须返回 0 行');
     } finally {
       bareClient.release();
@@ -166,6 +174,21 @@ async function expectPgDenied(fn, label) {
         INSERT INTO com.circle (id, tenant_id, type, name, owner_id)
         VALUES ('cr-sec-1', 'tenant-sec-check-a', 'topic', 'A圈子', 't1')
       `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.cases
+          (id, tenant_id, case_no, student_id, school_id, class_id, level, status, owner_id, owner_name, summary_ciphertext, summary_iv, summary_tag)
+        VALUES ('ca-sec-1', 'tenant-sec-check-a', 'YL-2026-9901', 's1', 'o-s1', 'c1', 'L1', 'pending_confirm', 't2', '周老师', 'c', 'i', 't')
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.case_interventions
+          (id, tenant_id, case_id, student_id, entry_type, title, actor_name, note_ciphertext, note_iv, note_tag)
+        VALUES ('ev-sec-1', 'tenant-sec-check-a', 'ca-sec-1', 's1', 'intervention', '面谈辅导', '周老师', 'c', 'i', 't')
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.case_referrals
+          (id, tenant_id, case_id, case_no, student_id, level, institution_id, institution_name, status, expires_at, package_ciphertext, package_iv, package_tag)
+        VALUES ('rf-sec-1', 'tenant-sec-check-a', 'ca-sec-1', 'YL-2026-9901', 's1', 'L1', 'in1', '机构', 'sent', now() + interval '7 days', 'c', 'i', 't')
+      `);
 
       await rlsClient.query(`SELECT set_config('app.tenant_id', 'tenant-sec-check-b', true)`);
       // 跨租户同 ID 写入不冲突
@@ -173,7 +196,17 @@ async function expectPgDenied(fn, label) {
         INSERT INTO app_runtime.passport_records (id, tenant_id, student_id, edu, title, source, recorded_on)
         VALUES ('pr1', 'tenant-sec-check-b', 's1', 'labor', 'B租户记录', 'self', CURRENT_DATE)
       `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.cases
+          (id, tenant_id, case_no, student_id, school_id, class_id, level, status, owner_id, owner_name, summary_ciphertext, summary_iv, summary_tag)
+        VALUES ('ca-sec-1', 'tenant-sec-check-b', 'YL-2026-9901', 's1', 'o-s1', 'c1', 'L1', 'pending_confirm', 't2', '周老师', 'c', 'i', 't')
+      `);
       assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.check_ins WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT check_ins 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.cases WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT cases 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.case_interventions WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT case_interventions 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.case_referrals WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT case_referrals 必须为 0 行');
+      assert.equal((await rlsClient.query(`UPDATE app_runtime.cases SET status = 'dismissed' WHERE id = 'ca-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE cases 必须为 0 行');
+      assert.equal((await rlsClient.query(`UPDATE app_runtime.case_referrals SET status = 'accepted' WHERE id = 'rf-sec-1'`)).rowCount, 0, '跨租户 UPDATE case_referrals 必须为 0 行');
       assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.notifications WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT notifications 必须为 0 行');
       assert.equal((await rlsClient.query(`UPDATE app_runtime.notifications SET read = true WHERE id = 'n-sec-1'`)).rowCount, 0, '跨租户 UPDATE notifications 必须为 0 行');
       assert.equal((await rlsClient.query(`DELETE FROM com.circle WHERE id = 'cr-sec-1'`)).rowCount, 0, '跨租户 DELETE com.circle 必须为 0 行');
@@ -200,6 +233,10 @@ async function expectPgDenied(fn, label) {
     await expectPgDenied(() => appPool.query(`UPDATE aud.audit_event SET result = 'allow'`), 'UPDATE aud.audit_event');
     await expectPgDenied(() => appPool.query(`DELETE FROM aud.audit_event`), 'DELETE aud.audit_event');
     await expectPgDenied(() => appPool.query(`DELETE FROM iam.tenant`), 'DELETE iam.tenant');
+    await expectPgDenied(() => appPool.query(`UPDATE app_runtime.case_interventions SET title = 'tamper'`), 'UPDATE app_runtime.case_interventions');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.case_interventions`), 'DELETE app_runtime.case_interventions');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.cases`), 'DELETE app_runtime.cases');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.case_referrals`), 'DELETE app_runtime.case_referrals');
 
     // 6. 校验已存在的 refresh_tokens 哈希格式合法
     const rtCheck = await ownerPool.query(`SELECT 1 FROM app_runtime.refresh_tokens WHERE token_hash !~ '^[0-9a-f]{64}$' LIMIT 1`);

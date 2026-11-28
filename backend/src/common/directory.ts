@@ -99,6 +99,27 @@ export class DirectoryRepository {
         class_name: '八年级（4）班',
         status: 'active',
       },
+      {
+        tenant_id: tenantId,
+        id: 't6',
+        account: 'psy02',
+        name: '林老师',
+        roles: [Role.psychologist],
+        purposes: ['PUR-01', 'PUR-02'] as PurposeCode[],
+        school_id: 'o-s2',
+        school_name: '演示第二中学',
+        status: 'active',
+      },
+      {
+        tenant_id: tenantId,
+        id: 'i2',
+        account: 'inst02',
+        name: '陈主任',
+        roles: [Role.institution],
+        purposes: ['PUR-02'] as PurposeCode[],
+        institution_name: '演示心理咨询中心',
+        status: 'active',
+      },
     ];
     const baseUsers: DirectoryUserRow[] = fixtures.USERS.map((u) => ({
       tenant_id: tenantId,
@@ -365,18 +386,22 @@ export class DirectoryRepository {
   }
 
   /**
-   * 统一数据域校验（P1-01）：
+   * 统一数据域校验（P1-01 + R1 同校边界加固）：
    * - 学生不存在于当前租户 -> 404 NOT_FOUND；
+   * - 心理教师/校领导若绑定了具体 school_id 且跨校访问 -> 403 FORBIDDEN；
    * - 仅具班主任角色（无心理教师/校领导角色）且跨班访问 -> 403 FORBIDDEN。
    */
   async assertStudentInScope(
     ctx: TenantCtx,
-    actor: Pick<DirectoryUserRow, 'roles' | 'class_id'>,
+    actor: Pick<DirectoryUserRow, 'roles' | 'class_id' | 'school_id'>,
     studentId: string,
   ): Promise<DirectoryStudentRow> {
     const student = await this.findStudent(ctx, studentId);
     if (!student) throw new Problem(404, 'NOT_FOUND', '学生不存在');
     const isSchoolWide = actor.roles.includes(Role.psychologist) || actor.roles.includes(Role.schoolLeader);
+    if (isSchoolWide && actor.school_id && student.school_id !== actor.school_id) {
+      throw new Problem(403, 'FORBIDDEN', '只能查看或操作本校学生的数据');
+    }
     if (actor.roles.includes(Role.headTeacher) && !isSchoolWide && student.class_id !== actor.class_id) {
       throw new Problem(403, 'FORBIDDEN', '只能查看或操作本班学生的数据');
     }

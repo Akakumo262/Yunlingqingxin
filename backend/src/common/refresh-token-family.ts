@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { Problem } from './problem';
 import { AuditService } from './audit';
+import { DirectoryRepository } from './directory';
 import { withTenantConnection, type TenantCtx } from '../infra/db';
 
 interface RefreshTokenRecord {
@@ -28,11 +29,31 @@ function sha256Hex(token: string): string {
 export class RefreshTokenFamily {
   private memSeq = 0;
   private readonly memory = new Map<string, RefreshTokenRecord>();
+  private readonly directory: DirectoryRepository;
 
   constructor(
     private readonly pool: Pool | null,
     private readonly audit?: AuditService,
-  ) {}
+    directory?: DirectoryRepository,
+  ) {
+    this.directory = directory ?? new DirectoryRepository(pool);
+  }
+
+  private async recordReplayAudit(tenantId: string, account: string, familyId: string): Promise<void> {
+    if (!this.audit) return;
+    const actor = await this.directory.findUserByAccount({ tenantId }, account).catch(() => null);
+    await this.audit.recordPersistent(
+      {
+        actorId: actor?.id ?? null,
+        actorRole: actor?.roles[0] ?? null,
+        action: 'auth.refresh_replay_detected',
+        resourceType: 'session',
+        resourceId: familyId,
+        result: 'deny',
+      },
+      { tenantId, account, detail: { family_id: familyId } },
+    );
+  }
 
   private mk(tenantId: string, tokenHash: string): string {
     return `${tenantId}:${tokenHash}`;
@@ -86,10 +107,7 @@ export class RefreshTokenFamily {
             rec.revoked_at = nowIso;
           }
         }
-        await this.audit?.recordPersistent(
-          { action: 'auth.refresh_replay_detected', resourceType: 'session', resourceId: existing.family_id, result: 'deny' },
-          { tenantId: ctx.tenantId, account: existing.account, detail: { family_id: existing.family_id } },
-        );
+        await this.recordReplayAudit(ctx.tenantId, existing.account, existing.family_id);
         throw new Problem(401, 'UNAUTHENTICATED', '检测到刷新令牌重放，已吊销整族会话');
       }
       if (Date.parse(existing.expires_at) <= Date.now()) {
@@ -158,10 +176,7 @@ export class RefreshTokenFamily {
     if (outcome.kind === 'invalid') throw new Problem(401, 'UNAUTHENTICATED', '刷新令牌无效');
     if (outcome.kind === 'expired') throw new Problem(401, 'UNAUTHENTICATED', '刷新令牌已过期');
     if (outcome.kind === 'replay') {
-      await this.audit?.recordPersistent(
-        { action: 'auth.refresh_replay_detected', resourceType: 'session', resourceId: outcome.familyId, result: 'deny' },
-        { tenantId: ctx.tenantId, account: outcome.account, detail: { family_id: outcome.familyId } },
-      );
+      await this.recordReplayAudit(ctx.tenantId, outcome.account, outcome.familyId);
       throw new Problem(401, 'UNAUTHENTICATED', '检测到刷新令牌重放，已吊销整族会话');
     }
     return { account: outcome.account, refreshToken: nextRefreshToken, familyId: outcome.familyId };

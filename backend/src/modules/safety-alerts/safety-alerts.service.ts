@@ -50,6 +50,7 @@ export interface SafetyAlertsDeps {
   notifications?: NotificationService;
   checkInRepo?: CheckInRepository;
   guardianUserIdsFor?: (ctx: TenantCtx, studentId: string) => Promise<string[]>;
+  activeCaseForStudent?: (ctx: TenantCtx, studentId: string) => Promise<{ id: string; level: SupportLevel } | null>;
 }
 
 const DAY = 86_400_000;
@@ -81,6 +82,7 @@ export class SafetyAlertsService implements OnModuleDestroy {
   private readonly notifications: NotificationService;
   private readonly checkInRepo?: CheckInRepository;
   private readonly guardianUserIdsFor?: (ctx: TenantCtx, studentId: string) => Promise<string[]>;
+  private readonly activeCaseForStudent?: (ctx: TenantCtx, studentId: string) => Promise<{ id: string; level: SupportLevel } | null>;
 
   constructor(
     private readonly repo: SafetyAlertsRepository,
@@ -92,6 +94,7 @@ export class SafetyAlertsService implements OnModuleDestroy {
     this.notifications = deps.notifications ?? new NotificationService(null);
     this.checkInRepo = deps.checkInRepo;
     this.guardianUserIdsFor = deps.guardianUserIdsFor;
+    this.activeCaseForStudent = deps.activeCaseForStudent;
 
     this.escalationAfterMs = options.escalationAfterMs ?? 30 * 60 * 1000;
     this.supervisionAfterMs = options.supervisionAfterMs ?? 60 * 60 * 1000;
@@ -240,6 +243,7 @@ export class SafetyAlertsService implements OnModuleDestroy {
       result.acked_by_name = u?.name ?? row.acked_by;
     }
     if (row.acked_at) result.acked_at = row.acked_at;
+    if (row.case_id) result.case_id = row.case_id;
     return result;
   }
 
@@ -284,13 +288,14 @@ export class SafetyAlertsService implements OnModuleDestroy {
     return alert;
   }
 
-  async markAlertConverted(ctx: TenantCtx, alertId: string | undefined): Promise<void> {
+  async markAlertConverted(ctx: TenantCtx, alertId: string | undefined, caseId?: string): Promise<void> {
     if (!alertId) return;
     const row = await this.repo.findAlert(ctx, alertId);
     if (!row || row.status === 'dismissed' || row.status === 'converted') return;
     await this.repo.transitionAlert(ctx, row, {
       allowedStatuses: ['open', 'acked', 'escalated'],
       status: 'converted',
+      caseId,
     });
   }
 
@@ -450,6 +455,9 @@ export class SafetyAlertsService implements OnModuleDestroy {
         if (u.roles.includes(Role.headTeacher) && !isSchoolWide) {
           const myClassStudents = await this.directory.listStudents(ctx, { classId: u.class_id });
           studentIds = myClassStudents.map((s) => s.id);
+        } else if (isSchoolWide && u.school_id) {
+          const mySchoolStudents = await this.directory.listStudents(ctx, { schoolId: u.school_id });
+          studentIds = mySchoolStudents.map((s) => s.id);
         }
         const statusFilter = typeof req.query.status === 'string' && req.query.status ? req.query.status : undefined;
         const rows = await this.repo.listAlerts(ctx, studentIds, statusFilter);
@@ -618,6 +626,10 @@ export class SafetyAlertsService implements OnModuleDestroy {
         }
 
         const classStudents = await this.directory.listStudents(ctx, { classId: targetClassId });
+        if (isSchoolWide && u.school_id && classStudents.some((s) => s.school_id !== u.school_id)) {
+          await this.auditDeny(u, 'safety.class_board', purpose, targetClassId, req.requestId);
+          throw new Problem(403, 'FORBIDDEN', '只能查看本校的班级');
+        }
         const studentIds = classStudents.map((s) => s.id);
         const alerts = await this.repo.listAlerts(ctx, studentIds);
         const levelBy = new Map<string, SupportLevel>();
@@ -694,10 +706,14 @@ export class SafetyAlertsService implements OnModuleDestroy {
         }
         const rows = await this.repo.listAlerts(ctx, [studentId]);
         const activeAlerts = rows.filter((x) => x.status !== 'dismissed');
-        const highestLevel = activeAlerts.reduce<SupportLevel>(
+        const activeCase = this.activeCaseForStudent ? await this.activeCaseForStudent(ctx, studentId) : null;
+        let highestLevel = activeAlerts.reduce<SupportLevel>(
           (max, r) => (LEVELS.indexOf(r.level) > LEVELS.indexOf(max) ? r.level : max),
           'L0',
         );
+        if (activeCase && LEVELS.indexOf(activeCase.level) > LEVELS.indexOf(highestLevel)) {
+          highestLevel = activeCase.level;
+        }
         const observations = await this.repo.listObservations(ctx, studentId);
         const dates = [6, 5, 4, 3, 2, 1, 0].map((d) => new Date(Date.now() - d * DAY).toISOString().slice(0, 10));
         const moodWeek = this.checkInRepo
@@ -721,6 +737,7 @@ export class SafetyAlertsService implements OnModuleDestroy {
             teacher_name: o.teacher_name,
             created_at: o.created_at,
           })),
+          ...(activeCase ? { case_id: activeCase.id } : {}),
           scripts: scripts.length ? scripts : fixtures.TALK_SCRIPTS,
         };
         await this.auditAllow(u, 'safety.student_card', purpose, studentId, undefined, req.requestId);

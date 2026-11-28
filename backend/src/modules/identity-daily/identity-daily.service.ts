@@ -518,6 +518,10 @@ export class IdentityDailyService {
     );
   }
 
+  async isActivated(ctx: TenantCtx, account: string): Promise<boolean> {
+    return this.repo.isActivated(ctx, account);
+  }
+
   async recordSensitive(
     account: string,
     route: RouteName,

@@ -32,15 +32,15 @@
 | 26 | CoreRoutes | classBoard | GET | `/classes/:id/board` | independent_pg_repo | M4-safety-alerts 独立仓储 |
 | 27 | CoreRoutes | studentCard | GET | `/students/:id/card` | independent_pg_repo | M4-safety-alerts 独立仓储 |
 | 28 | CoreRoutes | talkScripts | GET | `/talk-scripts` | independent_pg_repo | M4-safety-alerts 独立仓储 |
-| 29 | CoreRoutes | caseCreate | POST | `/cases` | mock_fallback | M2+ 分模块迁移 |
-| 30 | CoreRoutes | caseList | GET | `/cases` | mock_fallback | M2+ 分模块迁移 |
-| 31 | CoreRoutes | caseGet | GET | `/cases/:id` | mock_fallback | M2+ 分模块迁移 |
-| 32 | CoreRoutes | caseUpdate | PATCH | `/cases/:id` | mock_fallback | M2+ 分模块迁移 |
-| 33 | CoreRoutes | caseIntervention | POST | `/cases/:id/interventions` | mock_fallback | M2+ 分模块迁移 |
-| 34 | CoreRoutes | caseRefer | POST | `/cases/:id/referrals` | mock_fallback | M2+ 分模块迁移 |
-| 35 | CoreRoutes | referralList | GET | `/referrals` | mock_fallback | M2+ 分模块迁移 |
-| 36 | CoreRoutes | referralAccept | POST | `/referrals/:id/accept` | mock_fallback | M2+ 分模块迁移 |
-| 37 | CoreRoutes | referralFeedback | POST | `/referrals/:id/feedback` | mock_fallback | M2+ 分模块迁移 |
+| 29 | CoreRoutes | caseCreate | POST | `/cases` | independent_pg_repo | M5-cases-referrals 独立仓储 |
+| 30 | CoreRoutes | caseList | GET | `/cases` | independent_pg_repo | M5-cases-referrals 独立仓储 |
+| 31 | CoreRoutes | caseGet | GET | `/cases/:id` | independent_pg_repo | M5-cases-referrals 独立仓储 |
+| 32 | CoreRoutes | caseUpdate | PATCH | `/cases/:id` | independent_pg_repo | M5-cases-referrals 独立仓储 |
+| 33 | CoreRoutes | caseIntervention | POST | `/cases/:id/interventions` | independent_pg_repo | M5-cases-referrals 独立仓储 |
+| 34 | CoreRoutes | caseRefer | POST | `/cases/:id/referrals` | independent_pg_repo | M5-cases-referrals 独立仓储 |
+| 35 | CoreRoutes | referralList | GET | `/referrals` | independent_pg_repo | M5-cases-referrals 独立仓储 |
+| 36 | CoreRoutes | referralAccept | POST | `/referrals/:id/accept` | independent_pg_repo | M5-cases-referrals 独立仓储 |
+| 37 | CoreRoutes | referralFeedback | POST | `/referrals/:id/feedback` | independent_pg_repo | M5-cases-referrals 独立仓储 |
 | 38 | CoreRoutes | contentFeed | GET | `/contents` | mock_fallback | M2+ 分模块迁移 |
 | 39 | CoreRoutes | contentGet | GET | `/contents/:id` | mock_fallback | M2+ 分模块迁移 |
 | 40 | CoreRoutes | contentCreate | POST | `/contents` | mock_fallback | M2+ 分模块迁移 |
@@ -125,6 +125,6 @@
 
 ## 汇总
 
-- independent_pg_repo: 42
+- independent_pg_repo: 51
 - partial_pg: 0
-- mock_fallback: 76
+- mock_fallback: 67

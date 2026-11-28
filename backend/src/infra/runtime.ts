@@ -34,6 +34,8 @@ import { AssessmentRepository } from '../modules/assessment/assessment.repositor
 import { AssessmentService } from '../modules/assessment/assessment.service';
 import { SafetyAlertsRepository } from '../modules/safety-alerts/safety-alerts.repository';
 import { SafetyAlertsService } from '../modules/safety-alerts/safety-alerts.service';
+import { CasesReferralsRepository } from '../modules/cases-referrals/cases-referrals.repository';
+import { CasesReferralsService } from '../modules/cases-referrals/cases-referrals.service';
 
 type JsonRecord = Record<string, unknown>;
 export type RuntimeRequest = {
@@ -94,6 +96,17 @@ const SAFETY_ROUTES = new Set<RouteName>([
   'riskRuleUpdate',
   'supervisionList',
 ]);
+const CASES_REFERRALS_ROUTES = new Set<RouteName>([
+  'caseCreate',
+  'caseList',
+  'caseGet',
+  'caseUpdate',
+  'caseIntervention',
+  'caseRefer',
+  'referralList',
+  'referralAccept',
+  'referralFeedback',
+]);
 const CONTENT_ROUTES = new Set<RouteName>([
   'contentFeed',
   'contentGet',
@@ -135,6 +148,7 @@ export class RuntimeService implements OnModuleDestroy {
   public readonly identityDailyService: IdentityDailyService;
   public readonly assessmentService: AssessmentService;
   public readonly safetyAlertsService: SafetyAlertsService;
+  public readonly casesReferralsService: CasesReferralsService;
 
   private readonly seenMockNoticeIds = new Set<string>();
   private readonly ready: Promise<void>;
@@ -146,7 +160,7 @@ export class RuntimeService implements OnModuleDestroy {
     this.directory = new DirectoryRepository(this.pool, this.crypto);
     this.notifications = new NotificationService(this.pool);
     this.passportStamp = new PassportStampService(this.pool, this.crypto);
-    this.refreshTokens = new RefreshTokenFamily(this.pool, this.audit);
+    this.refreshTokens = new RefreshTokenFamily(this.pool, this.audit, this.directory);
 
     const checkInRepo = new CheckInRepository(this.pool);
     const identityRepo = new IdentityDailyRepository(
@@ -157,6 +171,7 @@ export class RuntimeService implements OnModuleDestroy {
       this.notifications,
     );
     const safetyRepo = new SafetyAlertsRepository(this.pool, this.crypto);
+    const casesRepo = new CasesReferralsRepository(this.pool, this.crypto);
 
     this.safetyAlertsService = new SafetyAlertsService(
       safetyRepo,
@@ -167,6 +182,7 @@ export class RuntimeService implements OnModuleDestroy {
         notifications: this.notifications,
         checkInRepo,
         guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
+        activeCaseForStudent: (ctx, sid) => this.casesReferralsService.activeCaseForStudent(ctx, sid),
       },
     );
 
@@ -191,6 +207,31 @@ export class RuntimeService implements OnModuleDestroy {
       async (ctx, sid) => (await identityRepo.consents(ctx, sid)).some((x) => x.purpose === 'assessment' && x.granted),
       this.directory,
     );
+
+    this.casesReferralsService = new CasesReferralsService(casesRepo, this.audit, {
+      directory: this.directory,
+      notifications: this.notifications,
+      markAlertConverted: (ctx, alertId, caseId) => this.safetyAlertsService.markAlertConverted(ctx, alertId, caseId),
+      guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
+      recordSensitiveAccess: (acc, sid, opts) => this.identityDailyService.recordSensitive(acc, 'caseGet', sid, opts),
+      resolveApprovedInstitution: async (_ctx, instId) => {
+        const seedHit = fixtures.INSTITUTIONS.find((i) => i.id === instId && i.status === 'approved');
+        if (seedHit) return { id: seedHit.id, name: seedHit.name };
+        const mockList = this.mock.call('institutionList', { token: 'mock.psy01' });
+        const dyn = Array.isArray(mockList.body)
+          ? (mockList.body as JsonRecord[]).find((i) => i.id === instId && i.status === 'approved')
+          : null;
+        return dyn ? { id: String(dyn.id), name: String(dyn.name) } : null;
+      },
+      hasBreakGlass: async (_ctx, caseId, _userId) => {
+        const grants = this.mock.call('accessGrantList', { token: 'mock.audit01' });
+        if (!Array.isArray(grants.body)) return false;
+        const now = Date.now();
+        return (grants.body as JsonRecord[]).some(
+          (g) => g.case_id === caseId && Date.parse(String(g.expires_at ?? '')) > now,
+        );
+      },
+    });
 
     this.snapshotInitialMockNotices();
     this.ready = this.initialize();
@@ -235,6 +276,10 @@ export class RuntimeService implements OnModuleDestroy {
       const user = await this.directory.findUserByAccount({ tenantId }, rotated.account);
       if (!user) throw new Problem(401, 'UNAUTHENTICATED', '账号不存在或已禁用');
       const claims = this.buildClaims(user);
+      const activated = await this.identityDailyService.isActivated(
+        { tenantId: user.tenant_id, userId: user.id },
+        user.account,
+      );
       await this.audit.recordPersistent(
         {
           actorId: user.id,
@@ -253,7 +298,7 @@ export class RuntimeService implements OnModuleDestroy {
           access_token: jwt.sign(claims, config.jwtSecret, { algorithm: 'HS256', expiresIn: config.accessTtlSec }),
           refresh_token: rotated.refreshToken,
           expires_in: config.accessTtlSec,
-          activated: true,
+          activated,
         },
       };
     }
@@ -447,9 +492,31 @@ export class RuntimeService implements OnModuleDestroy {
       return { status: response.status, body: response.body };
     }
 
-    // 8. 其余待迁移模块（阶段五–十四）：仅服务端内部构造 mock.<account> 调用参考实现
+    // 7.5 阶段五：独立个案与转介仓储（停止向 app_runtime.events 冗余双写）
+    if (CASES_REFERRALS_ROUTES.has(name)) {
+      const response = await this.casesReferralsService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
+        account,
+        tenantId,
+      );
+      return {
+        status: response.status,
+        body: response.body,
+        contentType: response.status >= 400 ? 'application/problem+json' : undefined,
+      };
+    }
+
+    // 8. 其余待迁移模块（阶段六–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案数据
+    let breakGlassTarget: { id: string; case_no: string } | null = null;
+    if (name === 'breakGlass' && dbUser) {
+      const meta = await this.casesReferralsService.findCaseMetaForBridge(ctx, dbUser, params.id, sentPurpose, requestId);
+      breakGlassTarget = { id: meta.id, case_no: meta.case_no };
+    }
+
     const internalMockToken = account ? `mock.${account}` : undefined;
-    const mockReq: MockRequest = { token: internalMockToken, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body };
+    const mockParams = breakGlassTarget && params.id !== 'ca1' ? { ...params, id: 'ca1' } : params;
+    const mockReq: MockRequest = { token: internalMockToken, purpose: sentPurpose, params: mockParams, query: req.query ?? {}, body: req.body };
     const response = this.mock.call(name, mockReq);
 
     if (response.status >= 400) {
@@ -476,7 +543,19 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 跨模块权威底座联动（AI/圈子危机表达 -> SafetyAlerts；个案建案 -> Alert converted；小行动/活动 -> PassportStamp；通知同步）
+    if (breakGlassTarget && response.body && typeof response.body === 'object') {
+      (response.body as JsonRecord).case_id = breakGlassTarget.id;
+      (response.body as JsonRecord).case_no = breakGlassTarget.case_no;
+    }
+    if (name === 'followUps' && dbUser && Array.isArray(response.body)) {
+      const talkOnly = (response.body as JsonRecord[]).filter((item) => item.from === 'talk');
+      const pgFollowUps = await this.casesReferralsService.listFollowUpItems(ctx, dbUser);
+      response.body = [...talkOnly, ...pgFollowUps].sort((a, b) =>
+        String(a.due_at ?? '').localeCompare(String(b.due_at ?? '')),
+      );
+    }
+
+    // 跨模块权威底座联动（AI/圈子危机表达 -> SafetyAlerts；小行动/活动 -> PassportStamp；通知同步）
     if (name === 'aiChat' && dbUser?.student_id && (response.body as JsonRecord)?.kind === 'crisis') {
       await this.safetyAlertsService.triggerSystemRule(ctx, dbUser.student_id, 'rr2', 'AI 助手对话中出现需要立即关注的表达');
     }
@@ -485,10 +564,6 @@ export class RuntimeService implements OnModuleDestroy {
       if (fixtures.CRISIS_WORDS.some((w) => contentText.includes(w))) {
         await this.safetyAlertsService.triggerSystemRule(ctx, dbUser.student_id, 'rr2', '成长圈发言中出现需要立即关注的表达');
       }
-    }
-    if (name === 'caseCreate' && dbUser) {
-      const alertId = typeof (req.body as JsonRecord)?.alert_id === 'string' ? String((req.body as JsonRecord).alert_id) : undefined;
-      if (alertId) await this.safetyAlertsService.markAlertConverted(ctx, alertId);
     }
     if (name === 'microActionDone' && dbUser?.student_id) {
       const dayIdx = Math.floor(Date.now() / 86_400_000) % fixtures.MICRO_ACTIONS.length;
@@ -545,18 +620,6 @@ export class RuntimeService implements OnModuleDestroy {
 
     if (CONTENT_ROUTES.has(name)) {
       response.body = await this.decorateContentResponse(name, response.body);
-    }
-
-    // P0-06：仅在个案详情 caseGet 成功返回真实 student.id 时写入当事人隐私访问日志，严禁对 caseList 或回退 's1' 刷日志
-    if (name === 'caseGet' && account) {
-      const realStudentId = (response.body as any)?.student?.id;
-      if (typeof realStudentId === 'string' && realStudentId) {
-        await this.identityDailyService.recordSensitive(account, 'caseGet', realStudentId, {
-          tenantId,
-          purpose: sentPurpose,
-          requestId,
-        });
-      }
     }
 
     // 统一持久化审计（写操作 + SENSITIVE_READS）
@@ -635,6 +698,7 @@ export class RuntimeService implements OnModuleDestroy {
         IDENTITY_DAILY_ROUTES.has(row.route_name) ||
         ASSESSMENT_ROUTES.has(row.route_name) ||
         SAFETY_ROUTES.has(row.route_name) ||
+        CASES_REFERRALS_ROUTES.has(row.route_name) ||
         row.route_name === 'checkInCreate'
       ) {
         continue;
@@ -649,10 +713,14 @@ export class RuntimeService implements OnModuleDestroy {
         const body = this.replaceIds(parsedBody, idMap);
         const params = this.replaceIds(row.params, idMap);
         const query = this.replaceIds(row.query, idMap);
+        const replayParams =
+          row.route_name === 'breakGlass' && params?.id && params.id !== 'ca1'
+            ? { ...params, id: 'ca1' }
+            : params;
         const result = this.mock.call(row.route_name, {
           token: AUTH_ROUTES.has(row.route_name) ? undefined : `mock.${row.account}`,
           purpose: row.purpose,
-          params,
+          params: replayParams,
           query,
           body,
         });
@@ -667,6 +735,18 @@ export class RuntimeService implements OnModuleDestroy {
             { tenantId, table: 'app_runtime.events', recordId: row.id, subjectId: row.account, field: 'result' },
           );
           const original = rawRes === JSON_NULL ? undefined : JSON.parse(rawRes);
+          if (
+            row.route_name === 'breakGlass' &&
+            result.body &&
+            typeof result.body === 'object' &&
+            original &&
+            typeof original === 'object'
+          ) {
+            (result.body as JsonRecord).case_id = String((original as JsonRecord).case_id ?? params.id);
+            if ((original as JsonRecord).case_no) {
+              (result.body as JsonRecord).case_no = String((original as JsonRecord).case_no);
+            }
+          }
           this.collectIds(original, result.body, idMap);
         }
       } catch (err) {
