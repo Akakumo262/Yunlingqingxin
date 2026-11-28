@@ -1,4 +1,5 @@
 require('./load-env.cjs');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Pool } = require('pg');
@@ -9,15 +10,58 @@ if (!url) {
   process.exit(1);
 }
 
-const files = ['0002_runtime_events.sql', '0003_runtime_event_purpose.sql', '0004_refresh_tokens.sql', '0005_check_ins.sql', '0006_content_discovery.sql', '0007_check_in_independent.sql', '0008_identity_daily_independent.sql', '0009_assessment_independent.sql', '0010_safety_alerts_independent.sql'];
-const sql = files.map((file) => fs.readFileSync(path.join(__dirname, '..', 'migrations', file), 'utf8').replace(/^\uFEFF/, '')).join('\n');
+const migrationsDir = path.join(__dirname, '..', 'migrations');
+const files = fs
+  .readdirSync(migrationsDir)
+  .filter((name) => /^\d{4}_.*\.sql$/.test(name))
+  .sort();
+
 const pool = new Pool({ connectionString: url });
 
 (async () => {
+  const client = await pool.connect();
   try {
-    await pool.query(sql);
-    console.log('数据库迁移完成：app_runtime.events');
+    await client.query(`CREATE SCHEMA IF NOT EXISTS app_runtime`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS app_runtime.schema_migrations (
+        filename TEXT PRIMARY KEY,
+        checksum TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+    await client.query(`REVOKE ALL ON app_runtime.schema_migrations FROM yunling_app`).catch(() => undefined);
+
+    const appliedRes = await client.query(`SELECT filename, checksum FROM app_runtime.schema_migrations`);
+    const applied = new Map(appliedRes.rows.map((r) => [r.filename, r.checksum]));
+
+    let newlyApplied = 0;
+    let skipped = 0;
+    for (const file of files) {
+      const raw = fs.readFileSync(path.join(migrationsDir, file), 'utf8').replace(/^\uFEFF/, '');
+      const checksum = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+      if (applied.get(file) === checksum) {
+        skipped += 1;
+        continue;
+      }
+      await client.query('BEGIN');
+      try {
+        await client.query(raw);
+        await client.query(
+          `INSERT INTO app_runtime.schema_migrations (filename, checksum, applied_at)
+           VALUES ($1, $2, now())
+           ON CONFLICT (filename) DO UPDATE SET checksum = EXCLUDED.checksum, applied_at = now()`,
+          [file, checksum],
+        );
+        await client.query('COMMIT');
+        newlyApplied += 1;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw new Error(`迁移文件 ${file} 执行失败：${err.message}`);
+      }
+    }
+    console.log(`数据库迁移完成：共 ${files.length} 个迁移（新执行 ${newlyApplied}，幂等跳过 ${skipped}）`);
   } finally {
+    client.release();
     await pool.end();
   }
 })().catch((error) => {

@@ -8,6 +8,7 @@ export class RuntimeController {
   @All('*')
   async dispatch(@Req() req: any, @Res() reply: any) {
     const result = await this.runtime.handle({
+      id: req.id,
       method: req.method,
       url: req.raw?.url ?? req.url,
       headers: req.headers,

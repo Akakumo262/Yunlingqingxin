@@ -14,7 +14,8 @@
     "test:check-in": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/check-in/check-in.service.spec.js",
     "test:identity-daily": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/identity-daily/identity-daily.service.spec.js",
     "test:assessment": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/assessment/assessment.service.spec.js",
-    "test:safety-alerts": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/safety-alerts/safety-alerts.service.spec.js"
+    "test:safety-alerts": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/safety-alerts/safety-alerts.service.spec.js",
+    "test:redteam": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/common/redteam-regression.spec.js"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.0",

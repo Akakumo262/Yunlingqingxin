@@ -1,62 +1,216 @@
 require('./load-env.cjs');
+const assert = require('node:assert/strict');
 const { Pool } = require('pg');
 
-const url = process.env.MIGRATE_DATABASE_URL || process.env.DATABASE_URL;
-if (!url) {
-  console.error('缺少数据库连接串');
+const appUrl = process.env.DATABASE_URL;
+const ownerUrl = process.env.MIGRATE_DATABASE_URL || process.env.DATABASE_URL;
+if (!appUrl) {
+  console.error('缺少 DATABASE_URL（必须使用非属主账号 yunling_app 进行真库安全核验）');
   process.exit(1);
 }
 
-const pool = new Pool({ connectionString: url });
+const appPool = new Pool({ connectionString: appUrl });
+const ownerPool = new Pool({ connectionString: ownerUrl });
+
+async function expectPgDenied(fn, label) {
+  let failed = false;
+  try {
+    await fn();
+  } catch (err) {
+    if (err && (err.code === '42501' || /permission denied|row-level security/i.test(err.message))) {
+      failed = true;
+    } else {
+      throw new Error(`${label} 抛出了非权限类异常：${err.code || ''} ${err.message}`);
+    }
+  }
+  if (!failed) throw new Error(`${label} 未被拒绝，存在越权风险`);
+}
+
 (async () => {
   try {
-    const rls = await pool.query(`
-      SELECT c.relrowsecurity, c.relforcerowsecurity
+    // 1. 显式校验 DATABASE_URL 运行身份为非特权 yunling_app
+    const roleRes = await appPool.query(`
+      SELECT current_user, rolsuper, rolbypassrls
+      FROM pg_roles
+      WHERE rolname = current_user
+    `);
+    const role = roleRes.rows[0];
+    assert.ok(role, '无法读取当前数据库角色');
+    assert.equal(role.current_user, 'yunling_app', `DATABASE_URL 必须以 yunling_app 连接，实际为 ${role.current_user}`);
+    assert.equal(role.rolsuper, false, 'yunling_app 严禁拥有 SUPERUSER 权限');
+    assert.equal(role.rolbypassrls, false, 'yunling_app 严禁拥有 BYPASSRLS 权限');
+
+    // 2. 遍历全库所有带 tenant_id 的基表/分区表 + iam.tenant + aud.audit_event_default，断言 ENABLE + FORCE RLS 与 NULLIF 策略
+    const tablesRes = await ownerPool.query(`
+      SELECT n.nspname AS schema_name,
+             c.relname AS table_name,
+             c.relkind,
+             c.relispartition,
+             c.relrowsecurity,
+             c.relforcerowsecurity,
+             EXISTS (
+               SELECT 1 FROM pg_attribute a
+               WHERE a.attrelid = c.oid AND a.attname = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped
+             ) AS has_tenant_col
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'app_runtime' AND c.relname = 'events'
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND c.relkind IN ('r', 'p')
+        AND (
+          EXISTS (
+            SELECT 1 FROM pg_attribute a
+            WHERE a.attrelid = c.oid AND a.attname = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped
+          )
+          OR (n.nspname = 'iam' AND c.relname = 'tenant')
+          OR (n.nspname = 'aud' AND c.relname = 'audit_event_default')
+        )
+      ORDER BY 1, 2
     `);
-    if (!rls.rows[0]?.relrowsecurity || !rls.rows[0]?.relforcerowsecurity) throw new Error('app_runtime.events 未启用强制 RLS');
-    const policy = await pool.query(`
-      SELECT 1 FROM pg_policies WHERE schemaname = 'app_runtime' AND tablename = 'events' AND policyname = 'tenant_events'
+
+    const mustInclude = new Set([
+      'iam.tenant',
+      'aud.audit_event',
+      'aud.audit_event_default',
+      'app_runtime.check_ins',
+      'app_runtime.audit_events',
+      'app_runtime.refresh_tokens',
+      'app_runtime.passport_records',
+      'app_runtime.assessment_sessions',
+      'app_runtime.safety_signals',
+      'app_runtime.safety_alerts',
+      'app_runtime.safety_supervisions',
+      'app_runtime.directory_orgs',
+      'app_runtime.directory_users',
+      'app_runtime.directory_students',
+      'app_runtime.notifications',
+    ]);
+    const seen = new Set(tablesRes.rows.map((r) => `${r.schema_name}.${r.table_name}`));
+    for (const required of mustInclude) {
+      assert.ok(seen.has(required), `缺少关键安全表：${required}`);
+    }
+
+    for (const t of tablesRes.rows) {
+      const fq = `${t.schema_name}.${t.table_name}`;
+      assert.equal(t.relrowsecurity, true, `${fq} 未开启 ENABLE ROW LEVEL SECURITY`);
+      assert.equal(t.relforcerowsecurity, true, `${fq} 未开启 FORCE ROW LEVEL SECURITY`);
+
+      const polRes = await ownerPool.query(
+        `SELECT policyname, qual, with_check FROM pg_policies WHERE schemaname = $1 AND tablename = $2`,
+        [t.schema_name, t.table_name],
+      );
+      assert.ok(polRes.rowCount >= 1, `${fq} 缺少 RLS Policy`);
+      for (const p of polRes.rows) {
+        assert.match(String(p.qual || ''), /nullif/i, `${fq}.${p.policyname} USING 未使用 NULLIF 防空串回退`);
+        assert.match(String(p.with_check || ''), /nullif/i, `${fq}.${p.policyname} WITH CHECK 未使用 NULLIF 防空串回退`);
+      }
+    }
+
+    // 3. 校验复合主键与敏感字段密文三元组（零明文列）
+    for (const tbl of ['passport_records', 'check_ins', 'audit_events', 'assessment_sessions']) {
+      const pkRes = await ownerPool.query(`
+        SELECT array_agg(a.attname::text ORDER BY u.ord) AS cols
+        FROM pg_constraint con
+        CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
+        WHERE con.conrelid = format('app_runtime.%I', $1::text)::regclass AND con.contype = 'p'
+      `, [tbl]);
+      assert.deepEqual(pkRes.rows[0]?.cols, ['tenant_id', 'id'], `app_runtime.${tbl} 主键必须为 (tenant_id, id)`);
+    }
+
+    const forbiddenPlainCols = await ownerPool.query(`
+      SELECT table_name, column_name
+      FROM information_schema.columns
+      WHERE table_schema = 'app_runtime'
+        AND (
+          (table_name = 'check_ins' AND column_name = 'note')
+          OR (table_name = 'safety_signals' AND column_name = 'message')
+          OR (table_name = 'safety_alerts' AND column_name IN ('reason', 'dismissed_reason'))
+          OR (table_name = 'passport_records' AND column_name = 'reflection')
+        )
     `);
-    if (!policy.rowCount) throw new Error('缺少租户隔离策略');
-    const refresh = await pool.query(`
-      SELECT c.relrowsecurity, c.relforcerowsecurity
-      FROM pg_class c
-      JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'app_runtime' AND c.relname = 'refresh_tokens'
-    `);
-    if (!refresh.rows[0]?.relrowsecurity || !refresh.rows[0]?.relforcerowsecurity) throw new Error('refresh_tokens 未启用强制 RLS');
-    const refreshPolicy = await pool.query(`
-      SELECT 1 FROM pg_policies WHERE schemaname = 'app_runtime' AND tablename = 'refresh_tokens' AND policyname = 'tenant_refresh_tokens'
-    `);
-    if (!refreshPolicy.rowCount) throw new Error('refresh_tokens 缺少租户隔离策略');
-    await pool.query(`SELECT set_config('app.tenant_id', 'tenant-demo', false)`);
-    const badHash = await pool.query(`SELECT 1 FROM app_runtime.refresh_tokens WHERE token_hash !~ '^[0-9a-f]{64}$' LIMIT 1`);
-    if (badHash.rowCount) throw new Error('刷新令牌未以 SHA-256 哈希保存');
-    const runtimeCheckIns = await pool.query(`
-      SELECT c.relrowsecurity, c.relforcerowsecurity
-      FROM pg_class c
-      JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'app_runtime' AND c.relname = 'check_ins'
-    `);
-    if (!runtimeCheckIns.rows[0]?.relrowsecurity || !runtimeCheckIns.rows[0]?.relforcerowsecurity) throw new Error('app_runtime.check_ins 未启用强制 RLS');
-    const runtimeCheckInsPolicy = await pool.query(`
-      SELECT 1 FROM pg_policies WHERE schemaname = 'app_runtime' AND tablename = 'check_ins' AND policyname = 'tenant_check_ins'
-    `);
-    if (!runtimeCheckInsPolicy.rowCount) throw new Error('app_runtime.check_ins 缺少租户隔离策略');
-    const noteColumns = await pool.query(`
-      SELECT column_name FROM information_schema.columns
-      WHERE table_schema = 'app_runtime' AND table_name = 'check_ins'
-        AND column_name IN ('note_ciphertext', 'note_iv', 'note_tag')
-    `);
-    if (noteColumns.rowCount !== 3) throw new Error('app_runtime.check_ins 缺少 AES-GCM 加密字段');
-    console.log('安全测试通过：事件、刷新令牌与打卡表强制 RLS、租户策略和敏感备注加密正常');
+    assert.equal(forbiddenPlainCols.rowCount, 0, `发现未清除的敏感明文列：${JSON.stringify(forbiddenPlainCols.rows)}`);
+
+    // 4. 实测无 GUC 裸查 = 0 行，跨租户 SELECT / UPDATE / DELETE = 0 行，复合主键跨租户同 ID 不冲突
+    const bareClient = await appPool.connect();
+    try {
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.safety_rules`)).rowCount, 0, '无 GUC 裸查 safety_rules 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.directory_users`)).rowCount, 0, '无 GUC 裸查 directory_users 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM iam.tenant`)).rowCount, 0, '无 GUC 裸查 iam.tenant 必须返回 0 行');
+    } finally {
+      bareClient.release();
+    }
+
+    const rlsClient = await appPool.connect();
+    try {
+      await ownerPool.query(`
+        SELECT set_config('app.tenant_id', 'tenant-sec-check-a', false);
+        INSERT INTO iam.tenant (id, type, name, status) VALUES ('tenant-sec-check-a', 'school', 'SecA', 'active') ON CONFLICT (id) DO NOTHING;
+        SELECT set_config('app.tenant_id', 'tenant-sec-check-b', false);
+        INSERT INTO iam.tenant (id, type, name, status) VALUES ('tenant-sec-check-b', 'school', 'SecB', 'active') ON CONFLICT (id) DO NOTHING;
+      `);
+      await rlsClient.query('BEGIN');
+      await rlsClient.query(`SELECT set_config('app.tenant_id', 'tenant-sec-check-a', true)`);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.check_ins (id, tenant_id, account, student_id, mood, created_at)
+        VALUES ('ci-shared-seed', 'tenant-sec-check-a', 'student01', 's1', 'good', now())
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.passport_records (id, tenant_id, student_id, edu, title, source, recorded_on)
+        VALUES ('pr1', 'tenant-sec-check-a', 's1', 'labor', 'A租户记录', 'self', CURRENT_DATE)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.notifications (id, tenant_id, user_id, kind, title, body, read)
+        VALUES ('n-sec-1', 'tenant-sec-check-a', 's1', 'system', 't', 'b', false)
+      `);
+      await rlsClient.query(`
+        INSERT INTO com.circle (id, tenant_id, type, name, owner_id)
+        VALUES ('cr-sec-1', 'tenant-sec-check-a', 'topic', 'A圈子', 't1')
+      `);
+
+      await rlsClient.query(`SELECT set_config('app.tenant_id', 'tenant-sec-check-b', true)`);
+      // 跨租户同 ID 写入不冲突
+      await rlsClient.query(`
+        INSERT INTO app_runtime.passport_records (id, tenant_id, student_id, edu, title, source, recorded_on)
+        VALUES ('pr1', 'tenant-sec-check-b', 's1', 'labor', 'B租户记录', 'self', CURRENT_DATE)
+      `);
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.check_ins WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT check_ins 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.notifications WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT notifications 必须为 0 行');
+      assert.equal((await rlsClient.query(`UPDATE app_runtime.notifications SET read = true WHERE id = 'n-sec-1'`)).rowCount, 0, '跨租户 UPDATE notifications 必须为 0 行');
+      assert.equal((await rlsClient.query(`DELETE FROM com.circle WHERE id = 'cr-sec-1'`)).rowCount, 0, '跨租户 DELETE com.circle 必须为 0 行');
+
+      // GUC 置空串回退也必须返回 0 行
+      await rlsClient.query(`SELECT set_config('app.tenant_id', '', true)`);
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.check_ins`)).rowCount, 0, '空串 GUC 查询必须返回 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.notifications`)).rowCount, 0, '空串 GUC 查询 notifications 必须返回 0 行');
+    } finally {
+      await rlsClient.query('ROLLBACK').catch(() => undefined);
+      rlsClient.release();
+      await ownerPool.query(`
+        SELECT set_config('app.tenant_id', 'tenant-sec-check-a', false);
+        DELETE FROM iam.tenant WHERE id = 'tenant-sec-check-a';
+        SELECT set_config('app.tenant_id', 'tenant-sec-check-b', false);
+        DELETE FROM iam.tenant WHERE id = 'tenant-sec-check-b';
+      `).catch(() => undefined);
+    }
+
+    // 5. 实测直查分区子表 aud.audit_event_default 被拒、审计表 UPDATE/DELETE 被拒、iam.tenant 写被拒
+    await expectPgDenied(() => appPool.query(`SELECT * FROM aud.audit_event_default LIMIT 1`), '直查分区子表 aud.audit_event_default');
+    await expectPgDenied(() => appPool.query(`UPDATE app_runtime.audit_events SET result = 'allow'`), 'UPDATE app_runtime.audit_events');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.audit_events`), 'DELETE app_runtime.audit_events');
+    await expectPgDenied(() => appPool.query(`UPDATE aud.audit_event SET result = 'allow'`), 'UPDATE aud.audit_event');
+    await expectPgDenied(() => appPool.query(`DELETE FROM aud.audit_event`), 'DELETE aud.audit_event');
+    await expectPgDenied(() => appPool.query(`DELETE FROM iam.tenant`), 'DELETE iam.tenant');
+
+    // 6. 校验已存在的 refresh_tokens 哈希格式合法
+    const rtCheck = await ownerPool.query(`SELECT 1 FROM app_runtime.refresh_tokens WHERE token_hash !~ '^[0-9a-f]{64}$' LIMIT 1`);
+    assert.equal(rtCheck.rowCount, 0, 'refresh_tokens 必须保存 SHA-256 十六进制哈希');
+
+    console.log(`安全核验全部通过：共校验 ${tablesRes.rowCount} 张表 FORCE RLS + NULLIF 策略、非属主 yunling_app 跨租户隔离、零明文列、分区子表封锁与追加式审计不可篡改`);
   } finally {
-    await pool.end();
+    await appPool.end();
+    await ownerPool.end();
   }
 })().catch((error) => {
-  console.error('安全测试失败：', error.message);
+  console.error('安全核验失败：', error.message);
   process.exit(1);
 });

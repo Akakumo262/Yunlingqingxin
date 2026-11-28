@@ -1,4 +1,4 @@
-﻿import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query } from '@nestjs/common';
 import { CheckInCreateReq, Routes } from '@yunling/contracts';
 import { CurrentUser, Guarded, type AuthUser } from '../../common/auth';
 import { ZodPipe } from '../../common/zod.pipe';

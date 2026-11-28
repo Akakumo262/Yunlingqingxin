@@ -64,8 +64,10 @@ test('timeouts escalate without claiming acknowledgement and stop clears timer',
   try {
     const created = await service.handle('signalCreate', req('PUR-02', {}, { source: 'one_click_help' }), 'student01');
     assert.equal(created.status, 201);
-    const otherSig = await repo.createSignal({ tenantId: 'tenant-b', userId: 'u-b' }, { studentId: 's1', source: 'teacher_observation', message: 'b' });
-    await repo.createAlert({ tenantId: 'tenant-b', userId: 'u-b' }, { signalId: otherSig.id, studentId: 's1', source: 'teacher_observation', level: 'L1', reason: 'b', dueAt: new Date().toISOString() });
+    const otherSig = await repo.createSignal({ tenantId: 'tenant-b', userId: 'u-b' }, { studentId: 's1', source: 'one_click_help', message: 'b' });
+    await repo.createAlert({ tenantId: 'tenant-b', userId: 'u-b' }, { signalId: otherSig.id, studentId: 's1', source: 'one_click_help', level: 'L3', reason: 'b', dueAt: new Date().toISOString() });
+    const l1Sig = await repo.createSignal({ tenantId: 'tenant-b', userId: 'u-b' }, { studentId: 's2', source: 'teacher_observation', message: 'l1' });
+    await repo.createAlert({ tenantId: 'tenant-b', userId: 'u-b' }, { signalId: l1Sig.id, studentId: 's2', source: 'teacher_observation', level: 'L1', reason: 'l1', dueAt: new Date().toISOString() });
     await new Promise(resolve => setTimeout(resolve, 55));
     const listed = await repo.listAlerts({ tenantId: 'tenant-demo', userId: 't1' });
     assert.equal(listed[0].status, 'escalated');
@@ -74,10 +76,14 @@ test('timeouts escalate without claiming acknowledgement and stop clears timer',
     const mine = (help.body as any[]).find((item: any) => item.id === (created.body as any).alert_id);
     assert.equal(mine.steps[1].done, false);
     assert.equal(String(mine.status_text).includes('看到了'), false);
-    assert.ok((await repo.listSupervisions({ tenantId: 'tenant-demo', userId: 't1' })).length > 0);
+    assert.ok((await repo.listSupervisions({ tenantId: 'tenant-demo', userId: 't1' })).some((s) => s.alert_id === (created.body as any).alert_id));
     const otherAlerts = await repo.listAlerts({ tenantId: 'tenant-b', userId: 'u-b' });
-    assert.equal(otherAlerts[0].status, 'escalated');
-    assert.equal(otherAlerts[0].level, 'L2');
+    const otherL3 = otherAlerts.find((a) => a.student_id === 's1')!;
+    const otherL1 = otherAlerts.find((a) => a.student_id === 's2')!;
+    assert.equal(otherL3.status, 'escalated');
+    assert.equal(otherL3.level, 'L3');
+    assert.equal(otherL1.status, 'open');
+    assert.equal(otherL1.level, 'L1');
     const actions = audit.list().map((e: any) => e.action);
     assert.ok(actions.includes('safety.alert_auto_escalate'));
     assert.ok(actions.includes('safety.alert_supervision'));
@@ -94,13 +100,13 @@ test('PostgreSQL non-owner RLS isolates safety rows across tenants', { skip: !pr
     await client.query('BEGIN');
     await client.query(`SELECT set_config('app.tenant_id', $1, true)`, ['tenant-rls-a']);
     await client.query(
-      `INSERT INTO app_runtime.safety_signals (id, tenant_id, student_id, source, message)
-       VALUES ($1, 'tenant-rls-a', 's1', 'teacher_observation', 'a')`,
+      `INSERT INTO app_runtime.safety_signals (id, tenant_id, student_id, source, message_ciphertext, message_iv, message_tag)
+       VALUES ($1, 'tenant-rls-a', 's1', 'teacher_observation', 'cipher', 'iv', 'tag')`,
       [`rls-signal-a-${suffix}`],
     );
     await client.query(
-      `INSERT INTO app_runtime.safety_alerts (id, tenant_id, signal_id, student_id, level, status, source, reason, due_at)
-       VALUES ($1, 'tenant-rls-a', $2, 's1', 'L1', 'open', 'teacher_observation', 'a', now())`,
+      `INSERT INTO app_runtime.safety_alerts (id, tenant_id, signal_id, student_id, level, status, source, reason_ciphertext, reason_iv, reason_tag, due_at)
+       VALUES ($1, 'tenant-rls-a', $2, 's1', 'L1', 'open', 'teacher_observation', 'cipher', 'iv', 'tag', now())`,
       [`rls-alert-a-${suffix}`, `rls-signal-a-${suffix}`],
     );
     await client.query(

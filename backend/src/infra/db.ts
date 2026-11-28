@@ -1,4 +1,4 @@
-﻿import { Kysely, PostgresDialect, Transaction, sql } from 'kysely';
+import { Kysely, PostgresDialect, Transaction, sql } from 'kysely';
 import { Pool, type PoolClient } from 'pg';
 
 /** Kysely 类型在迁移阶段由 kysely-codegen 生成。 */

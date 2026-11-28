@@ -4,7 +4,7 @@
 
 | # | 分组 | 路由名 | HTTP 方法 | 路径 | 当前状态 | 所属迁移阶段 |
 |---:|---|---|---|---|---|---|
-| 1 | CoreRoutes | health | GET | `/health` | partial_pg | M0-运行基座 |
+| 1 | CoreRoutes | health | GET | `/health` | independent_pg_repo | M0-运行基座（PG 探活） |
 | 2 | CoreRoutes | authDevLogin | POST | `/auth/dev-login` | independent_pg_repo | M2+ 分模块迁移 |
 | 3 | CoreRoutes | authWechatLogin | POST | `/auth/wechat/login` | independent_pg_repo | M2+ 分模块迁移 |
 | 4 | CoreRoutes | authPasswordLogin | POST | `/auth/password/login` | independent_pg_repo | M2+ 分模块迁移 |
@@ -58,11 +58,11 @@
 | 52 | CoreRoutes | institutionApply | POST | `/institutions/applications` | mock_fallback | M2+ 分模块迁移 |
 | 53 | CoreRoutes | institutionApplications | GET | `/institutions/applications` | mock_fallback | M2+ 分模块迁移 |
 | 54 | CoreRoutes | institutionReview | POST | `/institutions/:id/review` | mock_fallback | M2+ 分模块迁移 |
-| 55 | CoreRoutes | orgTree | GET | `/orgs` | mock_fallback | M2+ 分模块迁移 |
+| 55 | CoreRoutes | orgTree | GET | `/orgs` | independent_pg_repo | M5前置底座-DirectoryRepository |
 | 56 | CoreRoutes | regionReport | GET | `/reports/region` | mock_fallback | M2+ 分模块迁移 |
-| 57 | CoreRoutes | supervisionList | GET | `/supervisions` | mock_fallback | M2+ 分模块迁移 |
+| 57 | CoreRoutes | supervisionList | GET | `/supervisions` | independent_pg_repo | M4-safety-alerts 独立仓储 |
 | 58 | CoreRoutes | tenantList | GET | `/tenants` | mock_fallback | M2+ 分模块迁移 |
-| 59 | CoreRoutes | auditEvents | GET | `/audit/events` | mock_fallback | M2+ 分模块迁移 |
+| 59 | CoreRoutes | auditEvents | GET | `/audit/events` | independent_pg_repo | M5前置底座-串行哈希链审计 |
 | 60 | MoreRoutes | searchAll | GET | `/search` | mock_fallback | M2+ 分模块迁移 |
 | 61 | MoreRoutes | contentFavorite | POST | `/contents/:id/favorite` | mock_fallback | M2+ 分模块迁移 |
 | 62 | MoreRoutes | favoriteList | GET | `/me/favorites` | mock_fallback | M2+ 分模块迁移 |
@@ -87,9 +87,9 @@
 | 81 | MoreRoutes | activityWitness | POST | `/activities/:id/witness` | mock_fallback | M2+ 分模块迁移 |
 | 82 | MoreRoutes | passportAddRecord | POST | `/passport/records` | independent_pg_repo | M2+ 分模块迁移 |
 | 83 | MoreRoutes | passportUpdate | PATCH | `/passport` | independent_pg_repo | M2+ 分模块迁移 |
-| 84 | MoreRoutes | noticeList | GET | `/notifications` | mock_fallback | M2+ 分模块迁移 |
-| 85 | MoreRoutes | noticeRead | POST | `/notifications/:id/read` | mock_fallback | M2+ 分模块迁移 |
-| 86 | MoreRoutes | noticeReadAll | POST | `/notifications/read-all` | mock_fallback | M2+ 分模块迁移 |
+| 84 | MoreRoutes | noticeList | GET | `/notifications` | independent_pg_repo | M5前置底座-NotificationService |
+| 85 | MoreRoutes | noticeRead | POST | `/notifications/:id/read` | independent_pg_repo | M5前置底座-NotificationService |
+| 86 | MoreRoutes | noticeReadAll | POST | `/notifications/read-all` | independent_pg_repo | M5前置底座-NotificationService |
 | 87 | MoreRoutes | helpRequests | GET | `/me/help-requests` | independent_pg_repo | M4-safety-alerts 独立仓储 |
 | 88 | MoreRoutes | appointmentSlots | GET | `/appointments/slots` | mock_fallback | M2+ 分模块迁移 |
 | 89 | MoreRoutes | appointmentCreate | POST | `/appointments` | mock_fallback | M2+ 分模块迁移 |
@@ -102,7 +102,7 @@
 | 96 | MoreRoutes | classPush | POST | `/classes/:id/pushes` | mock_fallback | M2+ 分模块迁移 |
 | 97 | MoreRoutes | classPushList | GET | `/classes/:id/pushes` | mock_fallback | M2+ 分模块迁移 |
 | 98 | MoreRoutes | followUps | GET | `/follow-ups` | mock_fallback | M2+ 分模块迁移 |
-| 99 | MoreRoutes | guardianTaskDone | POST | `/guardian/tasks/done` | mock_fallback | M2+ 分模块迁移 |
+| 99 | MoreRoutes | guardianTaskDone | POST | `/guardian/tasks/done` | independent_pg_repo | M2+ 分模块迁移 |
 | 100 | MoreRoutes | assessmentHistory | GET | `/assessment-sessions` | independent_pg_repo | M3-assessment 独立仓储 |
 | 101 | MoreRoutes | assessmentOverview | GET | `/assessments/overview` | independent_pg_repo | M3-assessment 独立仓储 |
 | 102 | MoreRoutes | riskRuleList | GET | `/risk-rules` | independent_pg_repo | M4-safety-alerts 独立仓储 |
@@ -125,6 +125,6 @@
 
 ## 汇总
 
-- independent_pg_repo: 34
-- partial_pg: 1
-- mock_fallback: 83
+- independent_pg_repo: 42
+- partial_pg: 0
+- mock_fallback: 76
