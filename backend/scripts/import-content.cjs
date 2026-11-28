@@ -1,8 +1,11 @@
 require('./load-env.cjs');
 const crypto = require('node:crypto');
+const dns = require('node:dns').promises;
+const net = require('node:net');
 const { Pool } = require('pg');
 
 const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
 const USER_AGENT = 'YunlingQingxinContentImporter/0.1 (+content-review)';
 const KINDS = new Set(['ai_insight', 'competition', 'volunteer', 'policy', 'career', 'activity', 'other']);
 
@@ -23,10 +26,7 @@ function usage() {
   --summary      人工填写的摘要（写入 metadata）
   --metadata     额外 JSON 元数据
   --dry-run       只抓取、校验并输出结果，不写入数据库
-  --help          显示帮助
-
-安全边界：仅允许 cnt.content_source 中 active=true 的来源；robots.txt 获取失败时拒绝抓取；
-不绕过 robots、不自动标记 source_verified=true。审核通过后需由人工更新 source_verified。`);
+  --help          显示帮助`);
 }
 
 function parseArgs(argv) {
@@ -57,6 +57,33 @@ function hostAllowed(target, canonical) {
   return t === c || t.endsWith(`.${c}`);
 }
 
+function isPrivateIp(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:') || lower.startsWith('::ffff:127.') || lower.startsWith('::ffff:10.') || lower.startsWith('::ffff:192.168.');
+  }
+  return true;
+}
+
+async function assertPublicTarget(urlObj) {
+  const host = urlObj.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error(`拒绝访问本地或内网主机：${host}`);
+  }
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) throw new Error(`拒绝访问私有/环回地址：${host}`);
+    return;
+  }
+  const records = await dns.lookup(host, { all: true });
+  if (!records.length || records.some((r) => isPrivateIp(r.address))) {
+    throw new Error(`域名解析包含私有或受限网段，已拒绝抓取：${host}`);
+  }
+}
+
 function parseRobots(text) {
   const groups = [];
   let current = null;
@@ -84,42 +111,82 @@ function robotsMatch(pathname, rule) {
   return pathname.startsWith(normalized);
 }
 
-async function fetchText(url, options = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 12000);
-  try {
-    const response = await fetch(url, {
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,text/plain,*/*;q=0.8' },
-    });
-    if (!response.ok) throw new Error(`${url} 返回 HTTP ${response.status}`);
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength > MAX_BYTES) throw new Error(`${url} 超过 ${MAX_BYTES} 字节上限`);
-    return { response, text: buffer.toString('utf8') };
-  } finally {
-    clearTimeout(timer);
+async function readStreamWithLimit(response, maxBytes, controller, label) {
+  const contentLength = Number(response.headers.get('content-length') || '0');
+  if (contentLength > maxBytes) {
+    controller.abort();
+    throw new Error(`${label} 超过 ${maxBytes} 字节上限`);
   }
+  if (!response.body) return Buffer.alloc(0);
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of response.body) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      controller.abort();
+      throw new Error(`${label} 超过 ${maxBytes} 字节上限`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function fetchTextSafe(initialUrl, canonical, options = {}) {
+  let current = normalizeUrl(initialUrl.toString());
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    if (!hostAllowed(current, canonical)) {
+      throw new Error(`重定向或目标跳出白名单域名（${current.hostname}），已在发起请求前拦截`);
+    }
+    await assertPublicTarget(current);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 12000);
+    try {
+      const response = await fetch(current, {
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,text/plain,*/*;q=0.8' },
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) throw new Error(`${current} 返回重定向但缺少 Location 头`);
+        current = normalizeUrl(new URL(location, current).toString());
+        continue;
+      }
+      if (!response.ok) throw new Error(`${current} 返回 HTTP ${response.status}`);
+      const buffer = await readStreamWithLimit(response, MAX_BYTES, controller, current.toString());
+      return { finalUrl: current, text: buffer.toString('utf8'), bytes: buffer.byteLength };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error(`超过最大重定向跳数（${MAX_REDIRECTS}）`);
 }
 
 async function checkRobots(target) {
+  await assertPublicTarget(target);
   const robotsUrl = new URL('/robots.txt', target.origin).toString();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   let response;
   try {
     response = await fetch(robotsUrl, {
       redirect: 'error',
-      signal: AbortSignal.timeout(8000),
+      signal: controller.signal,
       headers: { 'user-agent': USER_AGENT, accept: 'text/plain,*/*;q=0.2' },
     });
+    if (response.status === 404) return { checkedAt: new Date().toISOString(), allowed: true, status: 404 };
+    if (!response.ok) throw new Error(`robots.txt 返回 HTTP ${response.status}，已拒绝抓取`);
+    const buf = await readStreamWithLimit(response, 512 * 1024, controller, robotsUrl);
+    const rules = parseRobots(buf.toString('utf8'));
+    const allowed = !rules.some((rule) => robotsMatch(target.pathname, rule));
+    if (!allowed) throw new Error(`robots.txt 禁止抓取 ${target.pathname}`);
+    return { checkedAt: new Date().toISOString(), allowed: true, status: response.status };
   } catch (error) {
-    throw new Error(`robots.txt 无法获取，已拒绝抓取：${error.message}`);
+    throw new Error(`robots.txt 校验未通过，已拒绝抓取：${error.message}`);
+  } finally {
+    clearTimeout(timer);
   }
-  if (response.status === 404) return { checkedAt: new Date().toISOString(), allowed: true, status: 404 };
-  if (!response.ok) throw new Error(`robots.txt 返回 HTTP ${response.status}，已拒绝抓取`);
-  const rules = parseRobots(await response.text());
-  const allowed = !rules.some((rule) => robotsMatch(target.pathname, rule));
-  if (!allowed) throw new Error(`robots.txt 禁止抓取 ${target.pathname}`);
-  return { checkedAt: new Date().toISOString(), allowed: true, status: response.status };
 }
 
 function parseMetadata(value) {
@@ -135,7 +202,7 @@ async function main() {
   if (!args.url || !args.kind || !args.contentId) throw new Error('必须提供 --url、--kind、--content-id（使用 --help 查看）');
   if (!KINDS.has(args.kind)) throw new Error(`未知 --kind：${args.kind}`);
   const target = normalizeUrl(args.url);
-  const metadata = { ...parseMetadata(args.metadata), title: args.title, summary: args.summary, imported_by: 'manual-http', importer_version: '0.1' };
+  const metadata = { ...parseMetadata(args.metadata), title: args.title, summary: args.summary, imported_by: 'manual-http', importer_version: '0.2' };
   if (metadata.title === undefined) delete metadata.title;
   if (metadata.summary === undefined) delete metadata.summary;
   const audienceStages = String(args.audience ?? '').split(',').map((x) => x.trim()).filter(Boolean);
@@ -150,9 +217,8 @@ async function main() {
     if (!source) throw new Error('地址不在 active 内容来源白名单内，请先运行 seed:content 或登记来源');
     const canonical = normalizeUrl(source.canonical_url);
     const robots = await checkRobots(target);
-    const fetched = await fetchText(target);
-    const finalUrl = normalizeUrl(fetched.response.url || target.toString());
-    if (!hostAllowed(finalUrl, canonical)) throw new Error('抓取发生跨域跳转，已拒绝写入');
+    const fetched = await fetchTextSafe(target, canonical);
+    const finalUrl = fetched.finalUrl;
     const contentHash = crypto.createHash('sha256').update(fetched.text, 'utf8').digest('hex');
     const result = {
       content_id: args.contentId,
@@ -165,7 +231,7 @@ async function main() {
       location: args.location ?? null,
       content_hash: contentHash,
       robots_checked_at: robots.checkedAt,
-      fetched_bytes: Buffer.byteLength(fetched.text, 'utf8'),
+      fetched_bytes: fetched.bytes,
       metadata,
     };
     if (args.dryRun) { console.log(JSON.stringify(result, null, 2)); return; }
@@ -198,4 +264,11 @@ async function main() {
   }
 }
 
-main().catch((error) => { console.error(`内容导入失败：${error.message}`); process.exit(1); });
+if (require.main === module) {
+  main().catch((error) => {
+    console.error('内容导入失败：', error.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { normalizeUrl, hostAllowed, isPrivateIp, assertPublicTarget, fetchTextSafe, readStreamWithLimit };

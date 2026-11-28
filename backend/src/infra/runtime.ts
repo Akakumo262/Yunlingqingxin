@@ -1,22 +1,43 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
-import { createHash, createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { Pool, PoolClient } from 'pg';
+import { randomUUID } from 'node:crypto';
+import { Pool } from 'pg';
 import * as jwt from 'jsonwebtoken';
 import { createMock, fixtures, type MockRequest } from '@yunling/contracts/dist/mock';
-import { HeaderNames, matchRoute, Routes, type RouteDef, type Role, type PurposeCode, type RouteName } from '@yunling/contracts';
-import { CheckInCreateReq } from '@yunling/contracts';
+import {
+  API_PREFIX,
+  CheckInCreateReq,
+  HeaderNames,
+  matchRoute,
+  Routes,
+  type FiveEdu,
+  type Notice,
+  type PurposeCode,
+  type Role,
+  type RouteDef,
+  type RouteName,
+} from '@yunling/contracts';
+import { z } from 'zod';
 import { config } from '../config';
-import { Problem } from '../common/problem';
 import { AuditService } from '../common/audit';
+import { verifyAccessToken, type AuthTokenClaims, type AuthUser } from '../common/auth';
+import { CryptoEnvelopeService } from '../common/crypto-envelope';
+import { DirectoryRepository, type DirectoryUserRow } from '../common/directory';
+import { NotificationService } from '../common/notifications';
+import { PassportStampService } from '../common/passport-stamp';
+import { formatProblemBody, parseZod, Problem } from '../common/problem';
+import { RefreshTokenFamily } from '../common/refresh-token-family';
+import { withTenantConnection, type TenantCtx } from './db';
+import { CheckInRepository } from '../modules/check-in/check-in.repository';
 import { CheckInService, type CheckInActor } from '../modules/check-in/check-in.service';
 import { IdentityDailyRepository, IdentityDailyService } from '../modules/identity-daily/identity-daily.service';
-import { AssessmentService } from '../modules/assessment/assessment.service';
 import { AssessmentRepository } from '../modules/assessment/assessment.repository';
+import { AssessmentService } from '../modules/assessment/assessment.service';
 import { SafetyAlertsRepository } from '../modules/safety-alerts/safety-alerts.repository';
 import { SafetyAlertsService } from '../modules/safety-alerts/safety-alerts.service';
 
 type JsonRecord = Record<string, unknown>;
-type RuntimeRequest = {
+export type RuntimeRequest = {
+  id?: string;
   method: string;
   url: string;
   headers: Record<string, string | string[] | undefined>;
@@ -24,47 +45,154 @@ type RuntimeRequest = {
   body?: unknown;
 };
 
-type Claims = jwt.JwtPayload & {
-  account: string;
-  tenant_id: string;
-  roles: Role[];
-  purposes: PurposeCode[];
-};
+const RefreshSessionReq = z.object({
+  refresh_token: z.string().min(8),
+  tenant_id: z.string().min(1).optional(),
+});
 
 const AUTH_ROUTES = new Set<RouteName>(['authDevLogin', 'authPasswordLogin', 'authWechatLogin']);
 const IDENTITY_DAILY_ROUTES = new Set<RouteName>([
-  'authDevLogin', 'authWechatLogin', 'authPasswordLogin', 'authActivate', 'authGuardianBind', 'me',
-  'consentGrant', 'consentRevoke', 'mePrivacy', 'homeGet', 'passportGet', 'passportAddRecord', 'passportUpdate', 'guardianSummary',
+  'authDevLogin',
+  'authWechatLogin',
+  'authPasswordLogin',
+  'authActivate',
+  'authGuardianBind',
+  'me',
+  'consentGrant',
+  'consentRevoke',
+  'mePrivacy',
+  'homeGet',
+  'passportGet',
+  'passportAddRecord',
+  'passportUpdate',
+  'guardianSummary',
+  'guardianTaskDone',
+  'noticeList',
+  'noticeRead',
+  'noticeReadAll',
 ]);
-const CONTENT_ROUTES = new Set<RouteName>(['contentFeed', 'contentGet', 'contentCreate', 'contentReviewQueue', 'contentAdminList', 'searchAll']);
+const ASSESSMENT_ROUTES = new Set<RouteName>([
+  'instrumentList',
+  'assessmentStart',
+  'assessmentSubmit',
+  'assessmentReport',
+  'assessmentHistory',
+  'assessmentOverview',
+]);
+const SAFETY_ROUTES = new Set<RouteName>([
+  'signalCreate',
+  'alertList',
+  'alertAck',
+  'alertEscalate',
+  'alertDismiss',
+  'observationCreate',
+  'classBoard',
+  'studentCard',
+  'talkScripts',
+  'helpRequests',
+  'riskRuleList',
+  'riskRuleUpdate',
+  'supervisionList',
+]);
+const CONTENT_ROUTES = new Set<RouteName>([
+  'contentFeed',
+  'contentGet',
+  'contentCreate',
+  'contentReviewQueue',
+  'contentAdminList',
+  'searchAll',
+]);
+const SENSITIVE_READS = new Set<RouteName>([
+  'alertList',
+  'classBoard',
+  'studentCard',
+  'caseList',
+  'caseGet',
+  'assessmentReport',
+  'referralList',
+  'regionReport',
+  'assessmentOverview',
+  'activityRoster',
+  'followUps',
+  'accessGrantList',
+  'exportList',
+  'regionDocument',
+]);
 const JSON_NULL = JSON.stringify(null);
 
-/**
- * 第一阶段的真实后端适配层：
- * - HTTP、JWT、事务和事件持久化由 backend 负责；
- * - contracts mock 只作为行为规格和种子数据来源；
- * - 每个成功写请求以 AES-GCM 加密事件写进 PostgreSQL，重启时按顺序重放。
- *
- * 这样可以先让 118 个契约在真实端口上运行，并为后续逐模块替换仓储保留可回放的行为基线。
- */
 @Injectable()
 export class RuntimeService implements OnModuleDestroy {
   private readonly mock = createMock();
-  private readonly pool = config.databaseUrl ? new Pool({ connectionString: config.databaseUrl, max: 10 }) : null;
-  private readonly key = createHash('sha256').update(config.dataEncryptionKey).digest();
-  private readonly checkInService: CheckInService;
-  private readonly identityDailyService: IdentityDailyService;
-  private readonly assessmentService: AssessmentService;
-  private readonly safetyAlertsService: SafetyAlertsService;
-  private readonly safetyAlertCompatIds = new Map<string, string>();
+  public readonly pool: Pool | null;
+  public readonly crypto: CryptoEnvelopeService;
+  public readonly audit: AuditService;
+  public readonly directory: DirectoryRepository;
+  public readonly notifications: NotificationService;
+  public readonly passportStamp: PassportStampService;
+  public readonly refreshTokens: RefreshTokenFamily;
+
+  public readonly checkInService: CheckInService;
+  public readonly identityDailyService: IdentityDailyService;
+  public readonly assessmentService: AssessmentService;
+  public readonly safetyAlertsService: SafetyAlertsService;
+
+  private readonly seenMockNoticeIds = new Set<string>();
   private readonly ready: Promise<void>;
 
   constructor() {
-    this.checkInService = new CheckInService(this.pool, config.dataEncryptionKey);
-    const identityRepo = new IdentityDailyRepository(this.pool);
-    this.identityDailyService = new IdentityDailyService(identityRepo, new AuditService(this.pool, config.dataEncryptionKey));
-    this.assessmentService = new AssessmentService(new AssessmentRepository(this.pool, config.dataEncryptionKey), new AuditService(this.pool, config.dataEncryptionKey), async (ctx, sid) => (await identityRepo.consents(ctx, sid)).some((x) => x.purpose === 'assessment' && x.granted));
-    this.safetyAlertsService = new SafetyAlertsService(new SafetyAlertsRepository(this.pool, config.dataEncryptionKey), new AuditService(this.pool, config.dataEncryptionKey));
+    this.pool = config.databaseUrl ? new Pool({ connectionString: config.databaseUrl, max: 10 }) : null;
+    this.crypto = new CryptoEnvelopeService(config.dataEncryptionKey);
+    this.audit = new AuditService(this.pool, this.crypto);
+    this.directory = new DirectoryRepository(this.pool, this.crypto);
+    this.notifications = new NotificationService(this.pool);
+    this.passportStamp = new PassportStampService(this.pool, this.crypto);
+    this.refreshTokens = new RefreshTokenFamily(this.pool, this.audit);
+
+    const checkInRepo = new CheckInRepository(this.pool);
+    const identityRepo = new IdentityDailyRepository(
+      this.pool,
+      this.crypto,
+      this.directory,
+      this.passportStamp,
+      this.notifications,
+    );
+    const safetyRepo = new SafetyAlertsRepository(this.pool, this.crypto);
+
+    this.safetyAlertsService = new SafetyAlertsService(
+      safetyRepo,
+      this.audit,
+      {},
+      {
+        directory: this.directory,
+        notifications: this.notifications,
+        checkInRepo,
+        guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
+      },
+    );
+
+    this.checkInService = new CheckInService(
+      this.pool,
+      this.crypto,
+      this.audit,
+      async (ctx, sid) => {
+        await this.safetyAlertsService.triggerSystemRule(ctx, sid, 'rr3', '最近 5 次心情记录都偏低');
+      },
+      checkInRepo,
+    );
+
+    this.identityDailyService = new IdentityDailyService(identityRepo, this.audit, {
+      checkInService: this.checkInService,
+      hasActiveL3Alert: (ctx, sid) => safetyRepo.hasActiveL3Alert(ctx, sid),
+    });
+
+    this.assessmentService = new AssessmentService(
+      new AssessmentRepository(this.pool, this.crypto),
+      this.audit,
+      async (ctx, sid) => (await identityRepo.consents(ctx, sid)).some((x) => x.purpose === 'assessment' && x.granted),
+      this.directory,
+    );
+
+    this.snapshotInitialMockNotices();
     this.ready = this.initialize();
   }
 
@@ -73,127 +201,386 @@ export class RuntimeService implements OnModuleDestroy {
     await this.pool?.end();
   }
 
+  private snapshotInitialMockNotices() {
+    for (const u of fixtures.USERS) {
+      const r = this.mock.call('noticeList', { token: `mock.${u.account}` });
+      const items = ((r.body as JsonRecord)?.items ?? []) as Notice[];
+      for (const item of items) this.seenMockNoticeIds.add(`${u.id}:${item.id}`);
+    }
+  }
+
+  private async syncMockNotices(tenantId: string) {
+    for (const u of fixtures.USERS) {
+      if (u.tenant_id !== tenantId) continue;
+      const r = this.mock.call('noticeList', { token: `mock.${u.account}` });
+      const items = ((r.body as JsonRecord)?.items ?? []) as Notice[];
+      const fresh = items.filter((item) => !this.seenMockNoticeIds.has(`${u.id}:${item.id}`));
+      for (const item of fresh.reverse()) {
+        this.seenMockNoticeIds.add(`${u.id}:${item.id}`);
+        await this.notifications.notify({ tenantId, userId: u.id }, [u.id], item.kind, item.title, item.body, item.link);
+      }
+    }
+  }
+
   async handle(req: RuntimeRequest): Promise<{ status: number; body: unknown; contentType?: string }> {
     await this.ready;
-    const routeMatch = matchRoute(req.method, req.url.split('?')[0]);
+    const requestId = req.id ?? this.header(req.headers[HeaderNames.requestId]) ?? `req-${randomUUID()}`;
+    const rawPath = req.url.split('?')[0];
+
+    // 刷新令牌轮换与重放熔断入口（ARCH-05）
+    if (req.method === 'POST' && (rawPath === `${API_PREFIX}/auth/refresh` || rawPath === '/auth/refresh')) {
+      const parsed = parseZod(RefreshSessionReq, req.body);
+      const tenantId = parsed.tenant_id ?? fixtures.TENANT_ID;
+      const rotated = await this.refreshTokens.rotate({ tenantId }, parsed.refresh_token, config.refreshTtlSec);
+      const user = await this.directory.findUserByAccount({ tenantId }, rotated.account);
+      if (!user) throw new Problem(401, 'UNAUTHENTICATED', '账号不存在或已禁用');
+      const claims = this.buildClaims(user);
+      await this.audit.recordPersistent(
+        {
+          actorId: user.id,
+          actorRole: user.roles[0],
+          action: 'auth.token_refresh',
+          resourceType: 'session',
+          resourceId: rotated.familyId,
+          result: 'allow',
+          requestId,
+        },
+        { tenantId: user.tenant_id, account: user.account },
+      );
+      return {
+        status: 200,
+        body: {
+          access_token: jwt.sign(claims, config.jwtSecret, { algorithm: 'HS256', expiresIn: config.accessTtlSec }),
+          refresh_token: rotated.refreshToken,
+          expires_in: config.accessTtlSec,
+          activated: true,
+        },
+      };
+    }
+
+    const routeMatch = matchRoute(req.method, rawPath);
     if (!routeMatch) throw new Problem(404, 'NOT_FOUND', '接口不存在');
     const { name, params } = routeMatch;
     const route = Routes[name];
-    const account = this.accountFromHeader(req.headers[HeaderNames.auth]);
-    const token = account ? `mock.${account}` : undefined;
-    const purpose = this.header(req.headers[HeaderNames.purpose]);
-    if (['instrumentList', 'assessmentStart', 'assessmentSubmit', 'assessmentReport', 'assessmentHistory', 'assessmentOverview'].includes(name)) {
-      const response = await this.assessmentService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
-      if (response.status < 300 && name === 'assessmentSubmit' && account && (response.body as JsonRecord)?.kind === 'screening' && (response.body as JsonRecord)?.suggest_talk && this.assessmentService.consumeNewRuleTrigger(params.id)) {
-        // Transitional bridge: the independent assessment rule event is authoritative, while the legacy alert view remains compatible.
-        await this.safetyAlertsService.handle('signalCreate', { purpose: 'PUR-02', params: {}, query: {}, body: { source: 'assessment_rule', message: '测评结果提示近期状态偏低', student_id: fixtures.USERS.find((x) => x.account === account)?.student_id } }, account);
+
+    // 1. 真实 PostgreSQL 探活（P1-05）
+    if (name === 'health') {
+      if (!this.pool) {
+        return { status: 200, body: { status: 'ok', data: 'memory', time: new Date().toISOString() } };
       }
-      if (response.status < 300 && name === 'assessmentReport' && account) {
-        const sensitiveStudent = String((await this.assessmentService.studentIdFor(account, params.id)) ?? 's1');
-        await this.identityDailyService.recordSensitive(account, name, sensitiveStudent);
-      }
-      return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
+      await Promise.race([
+        this.pool.query('SELECT 1'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Database health probe timed out')), 2000)),
+      ]);
+      return { status: 200, body: { status: 'ok', data: 'postgres', time: new Date().toISOString() } };
     }
-    const safetyRoutes = new Set<RouteName>(['signalCreate', 'alertList', 'alertAck', 'alertEscalate', 'alertDismiss', 'observationCreate', 'classBoard', 'studentCard', 'talkScripts', 'helpRequests', 'riskRuleList', 'riskRuleUpdate']);
-    if (safetyRoutes.has(name)) {
-      const response = await this.safetyAlertsService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
-      if (response.status < 300 && name === 'signalCreate' && account) {
-        // Transition bridge for legacy guardian summaries and notices while their module is still mock-backed.
-        const legacy = this.mock.call(name, { token: `mock.${account}`, purpose, params, query: req.query ?? {}, body: req.body });
-        const safetyAlertId = String((response.body as JsonRecord)?.alert_id ?? '');
-        const legacyAlertId = String((legacy.body as JsonRecord)?.alert_id ?? '');
-        if (safetyAlertId && legacyAlertId) this.safetyAlertCompatIds.set(safetyAlertId, legacyAlertId);
+
+    // 2. 全局统一网关认证 + RBAC + 目的码校验（P0-01 + ARCH-05，严禁采信无签名 mock.* 请求头）
+    const sentPurpose = this.header(req.headers[HeaderNames.purpose]) as PurposeCode | undefined;
+    let authUser: AuthUser | undefined;
+    let dbUser: DirectoryUserRow | undefined;
+
+    if (route.roles !== 'public') {
+      authUser = verifyAccessToken(this.header(req.headers[HeaderNames.auth]));
+      const found = await this.directory.findUserByAccount({ tenantId: authUser.tid }, authUser.account);
+      if (!found) throw new Problem(401, 'UNAUTHENTICATED', '账号不存在或已停用');
+      dbUser = found;
+
+      if (route.roles.length && !route.roles.some((r) => found.roles.includes(r))) {
+        await this.audit.recordPersistent(
+          {
+            actorId: found.id,
+            actorRole: found.roles[0],
+            purpose: sentPurpose ?? null,
+            action: `${route.method} ${route.path}`,
+            resourceType: route.path.split('/')[1] || 'route',
+            resourceId: params.id ?? null,
+            result: 'deny',
+            requestId,
+          },
+          { tenantId: found.tenant_id, account: found.account },
+        );
+        throw new Problem(403, 'FORBIDDEN', '当前角色无权访问');
       }
-      if (response.status < 300 && account && ['alertAck', 'alertEscalate', 'alertDismiss'].includes(name)) {
-        const legacyId = this.safetyAlertCompatIds.get(params.id);
-        if (legacyId) this.mock.call(name, { token: `mock.${account}`, purpose, params: { ...params, id: legacyId }, query: req.query ?? {}, body: req.body });
+
+      if (route.purpose && (sentPurpose !== route.purpose || !found.purposes.includes(route.purpose))) {
+        await this.audit.recordPersistent(
+          {
+            actorId: found.id,
+            actorRole: found.roles[0],
+            purpose: sentPurpose ?? null,
+            action: `${route.method} ${route.path}`,
+            resourceType: route.path.split('/')[1] || 'route',
+            resourceId: params.id ?? null,
+            result: 'deny',
+            requestId,
+          },
+          { tenantId: found.tenant_id, account: found.account },
+        );
+        throw new Problem(403, 'PURPOSE_DENIED', '目的码不允许', `该接口要求 ${route.purpose}，当前为 ${sentPurpose ?? '未携带'}`);
       }
-      if (response.status < 300 && account && name === 'studentCard') await this.identityDailyService.recordSensitive(account, name, params.id || 's1');
-      return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
+      authUser.activePurpose = sentPurpose;
     }
-    if (name === 'checkInCreate' || name === 'checkInList') {
-      const actor = this.checkInActor(account, purpose);
-      if (name === 'checkInCreate') {
-        const parsed = CheckInCreateReq.safeParse(req.body ?? {});
-        if (!parsed.success) {
-          throw new Problem(422, 'VALIDATION_FAILED', '请求参数不合法', parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
+
+    const account = dbUser?.account;
+    const tenantId = dbUser?.tenant_id ?? fixtures.TENANT_ID;
+    const ctx: TenantCtx = { tenantId, userId: dbUser?.id, studentId: dbUser?.student_id };
+
+    // 3. 审计日志与组织树直连权威底座
+    if (name === 'auditEvents' && dbUser) {
+      const page = await this.audit.listPersistent(ctx, req.query ?? {});
+      return { status: 200, body: page };
+    }
+    if (name === 'orgTree' && dbUser) {
+      const tree = await this.directory.getOrgTree(ctx);
+      return { status: 200, body: tree };
+    }
+
+    // 4. 阶段三：独立测评仓储
+    if (ASSESSMENT_ROUTES.has(name)) {
+      const response = await this.assessmentService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, requestId },
+        account,
+        tenantId,
+      );
+      if (
+        response.status < 300 &&
+        name === 'assessmentSubmit' &&
+        dbUser?.student_id &&
+        (response.body as JsonRecord)?.kind === 'screening' &&
+        (response.body as JsonRecord)?.suggest_talk &&
+        this.assessmentService.consumeNewRuleTrigger(params.id)
+      ) {
+        const insName = String((response.body as JsonRecord)?.instrument_name ?? '状态问卷');
+        await this.safetyAlertsService.triggerSystemRule(ctx, dbUser.student_id, 'rr4', `《${insName}》结果提示近期状态偏低`);
+      }
+      if (response.status < 300 && name === 'assessmentReport' && account && dbUser && !dbUser.roles.includes('student' as Role)) {
+        const sensitiveStudent = await this.assessmentService.studentIdFor(account, params.id, tenantId);
+        if (sensitiveStudent) {
+          await this.identityDailyService.recordSensitive(account, name, sensitiveStudent, {
+            instrumentName: String((response.body as JsonRecord)?.instrument_name ?? ''),
+            tenantId,
+            purpose: sentPurpose,
+            requestId,
+          });
         }
-        const body = await this.checkInService.create(actor, parsed.data);
-        await this.appendEvent(actor.account, route, name, purpose as PurposeCode | null, params, req.query ?? {}, req.body, body);
+      }
+      return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
+    }
+
+    // 5. 阶段四：独立安全预警与督办仓储
+    if (SAFETY_ROUTES.has(name)) {
+      const response = await this.safetyAlertsService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, requestId },
+        account,
+        tenantId,
+      );
+      if (response.status < 300 && account && name === 'studentCard' && params.id) {
+        await this.identityDailyService.recordSensitive(account, name, params.id, {
+          tenantId,
+          purpose: sentPurpose,
+          requestId,
+        });
+      }
+      return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
+    }
+
+    // 6. 阶段一：独立打卡仓储（停止向 app_runtime.events 冗余双写）
+    if (name === 'checkInCreate' || name === 'checkInList') {
+      const actor: CheckInActor = {
+        account: dbUser!.account,
+        tenantId: dbUser!.tenant_id,
+        userId: dbUser!.id,
+        studentId: dbUser!.student_id,
+        roles: dbUser!.roles,
+        purposes: dbUser!.purposes,
+        activePurpose: sentPurpose,
+        requestId,
+      };
+      if (name === 'checkInCreate') {
+        const parsed = parseZod(CheckInCreateReq, req.body);
+        const body = await this.checkInService.create(actor, parsed);
         return { status: 201, body };
       }
       const body = await this.checkInService.list(actor, req.query ?? {});
       return { status: 200, body };
     }
+
+    // 7. 阶段二：身份、同意、隐私、护照、首页与家长摘要（停止向 app_runtime.events 冗余双写）
     if (IDENTITY_DAILY_ROUTES.has(name)) {
-      let response = await this.identityDailyService.handle(name, { purpose, params, query: req.query ?? {}, body: req.body }, account);
-      if (response.status < 300) {
-        // Transition bridge for modules that still own their in-memory event graph.
-        if (['authActivate', 'authGuardianBind', 'consentGrant', 'consentRevoke', 'passportAddRecord', 'passportUpdate'].includes(name)) {
-          this.mock.call(name, { token: account ? `mock.${account}` : undefined, purpose, params, query: req.query ?? {}, body: req.body });
-        }
-        if (name === 'homeGet' && account) {
-          const legacy = this.mock.call(name, { token: `mock.${account}`, purpose, params, query: req.query ?? {}, body: req.body });
-          response = { ...response, body: { ...(legacy.body as JsonRecord), ...(response.body as JsonRecord), micro_action: (legacy.body as JsonRecord).micro_action, plan: (legacy.body as JsonRecord).plan, activities: (legacy.body as JsonRecord).activities, from_teacher: (legacy.body as JsonRecord).from_teacher } };
-          response = { ...response, body: await this.decorateHomeResponse(account, response.body, purpose) };
-        }
-        if (name === 'guardianSummary' && account) {
-          const legacy = this.mock.call(name, { token: `mock.${account}`, purpose, params, query: req.query ?? {}, body: req.body });
-          response = { ...response, body: { ...(response.body as JsonRecord), ...(legacy.body as JsonRecord), child: (response.body as JsonRecord).child } };
-        }
-        if (name === 'passportGet' && account) {
-          const legacy = this.mock.call(name, { token: `mock.${account}`, purpose, params, query: req.query ?? {}, body: req.body });
-          if (legacy.status < 300 && legacy.body && response.body) {
-            const own = response.body as JsonRecord;
-            const old = legacy.body as JsonRecord;
-            const records = [...(Array.isArray(own.records) ? own.records : [])];
-            for (const item of Array.isArray(old.records) ? old.records : []) if (!records.some((x) => String((x as JsonRecord).id) === String((item as JsonRecord).id))) records.push(item);
-            own.records = records;
-            own.stamps = ['moral', 'intellectual', 'physical', 'aesthetic', 'labor'].map((edu) => ({ edu, count: records.filter((x) => String((x as JsonRecord).edu) === edu).length }));
-          }
+      const response = await this.identityDailyService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, requestId },
+        account,
+        tenantId,
+      );
+      if (response.status >= 300) {
+        return { status: response.status, body: response.body, contentType: 'application/problem+json' };
+      }
+
+      // 仅对尚未迁移模块（学习计划/五育活动/班级推送/小行动状态）做薄内存桥接，不污染 guardianBind/passport/guardianSummary
+      if ((name === 'consentGrant' || name === 'consentRevoke') && account) {
+        this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
+      }
+      if (name === 'homeGet' && account) {
+        const legacy = this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
+        if (legacy.status < 300 && legacy.body && typeof legacy.body === 'object') {
+          const lb = legacy.body as JsonRecord;
+          const own = response.body as JsonRecord;
+          const decoratedRecommended = await this.decorateContentCards(Array.isArray(own.recommended) ? (own.recommended as JsonRecord[]) : []);
+          response.body = {
+            ...own,
+            recommended: decoratedRecommended,
+            micro_action: lb.micro_action ?? own.micro_action,
+            plan: lb.plan ?? null,
+            activities: lb.activities ?? [],
+            from_teacher: lb.from_teacher ?? [],
+          };
         }
       }
-      if (response.status < 300 && account && ['studentCard', 'assessmentReport', 'caseGet', 'caseList'].includes(name)) {
-        const sensitiveStudent = String((req.query?.student_id ?? params.id ?? '') || 's1');
-        await this.identityDailyService.recordSensitive(account, name, sensitiveStudent);
-      }
-      const eventAccount = account ?? this.accountForRequest(name, req.body) ?? (route.roles === 'public' && route.method !== 'GET' ? 'ops01' : undefined);
-      if (AUTH_ROUTES.has(name) && response.status < 300) {
-        const body = await this.issueAccessToken(name, req.body, response.body as JsonRecord);
-        if (eventAccount) await this.appendEvent(eventAccount, route, name, purpose as PurposeCode | null, params, req.query ?? {}, req.body, body);
+      if (AUTH_ROUTES.has(name)) {
+        const body = await this.issueAccessToken(name, req.body, response.body as JsonRecord, tenantId);
         return { status: response.status, body };
       }
-      if (response.status < 300 && route.method !== 'GET' && eventAccount) await this.appendEvent(eventAccount, route, name, purpose as PurposeCode | null, params, req.query ?? {}, req.body, response.body);
-      return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
+      return { status: response.status, body: response.body };
     }
-    const mockReq: MockRequest = { token, purpose, params, query: req.query ?? {}, body: req.body };
-    const response = this.mock.call(name, mockReq);
-    if (name === 'aiChat' && response.status < 300 && account && (response.body as JsonRecord)?.kind === 'crisis') {
-      await this.safetyAlertsService.handle('signalCreate', { purpose: 'PUR-02', params: {}, query: {}, body: { source: 'ai_guardrail', message: 'AI 安全表达触发提醒', student_id: fixtures.USERS.find((x) => x.account === account)?.student_id } }, account);
-    }
-    const eventAccount = account ?? this.accountForRequest(name, req.body) ?? (route.roles === 'public' && route.method !== 'GET' ? 'ops01' : undefined);
 
-    if (CONTENT_ROUTES.has(name) && response.status < 300) {
+    // 8. 其余待迁移模块（阶段五–十四）：仅服务端内部构造 mock.<account> 调用参考实现
+    const internalMockToken = account ? `mock.${account}` : undefined;
+    const mockReq: MockRequest = { token: internalMockToken, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body };
+    const response = this.mock.call(name, mockReq);
+
+    if (response.status >= 400) {
+      if (response.status === 403 && dbUser) {
+        await this.audit.recordPersistent(
+          {
+            actorId: dbUser.id,
+            actorRole: dbUser.roles[0],
+            purpose: sentPurpose ?? null,
+            action: `${route.method} ${route.path}`,
+            resourceType: route.path.split('/')[1] || 'route',
+            resourceId: params.id ?? null,
+            result: 'deny',
+            requestId,
+          },
+          { tenantId: dbUser.tenant_id, account: dbUser.account },
+        );
+      }
+      const p = response.body as JsonRecord;
+      return {
+        status: response.status,
+        body: { ...p, request_id: requestId },
+        contentType: 'application/problem+json',
+      };
+    }
+
+    // 跨模块权威底座联动（AI/圈子危机表达 -> SafetyAlerts；个案建案 -> Alert converted；小行动/活动 -> PassportStamp；通知同步）
+    if (name === 'aiChat' && dbUser?.student_id && (response.body as JsonRecord)?.kind === 'crisis') {
+      await this.safetyAlertsService.triggerSystemRule(ctx, dbUser.student_id, 'rr2', 'AI 助手对话中出现需要立即关注的表达');
+    }
+    if (name === 'postCreate' && dbUser?.student_id) {
+      const contentText = String((req.body as JsonRecord)?.content ?? '');
+      if (fixtures.CRISIS_WORDS.some((w) => contentText.includes(w))) {
+        await this.safetyAlertsService.triggerSystemRule(ctx, dbUser.student_id, 'rr2', '成长圈发言中出现需要立即关注的表达');
+      }
+    }
+    if (name === 'caseCreate' && dbUser) {
+      const alertId = typeof (req.body as JsonRecord)?.alert_id === 'string' ? String((req.body as JsonRecord).alert_id) : undefined;
+      if (alertId) await this.safetyAlertsService.markAlertConverted(ctx, alertId);
+    }
+    if (name === 'microActionDone' && dbUser?.student_id) {
+      const dayIdx = Math.floor(Date.now() / 86_400_000) % fixtures.MICRO_ACTIONS.length;
+      const actionSeed = fixtures.MICRO_ACTIONS[dayIdx];
+      const today = new Date().toISOString().slice(0, 10);
+      await this.passportStamp.stamp(ctx, dbUser.student_id, {
+        edu: actionSeed.edu,
+        title: actionSeed.title,
+        source: 'action',
+        sourceRefId: `action:${params.id}:${today}`,
+        date: today,
+      });
+    }
+    if (name === 'planStepDone' && dbUser?.student_id) {
+      const planBody = response.body as JsonRecord;
+      const doneDays = Array.isArray(planBody?.done_days) ? planBody.done_days : [];
+      if (doneDays.length > 0 && doneDays.length === Number(planBody?.days)) {
+        const edu: FiveEdu = planBody.channel === 'five_edu' ? 'physical' : 'intellectual';
+        await this.passportStamp.stamp(ctx, dbUser.student_id, {
+          edu,
+          title: `完成了“${String(planBody.title)}”`,
+          source: 'action',
+          sourceRefId: `plan:${params.id}`,
+        });
+      }
+    }
+    if (name === 'activityReflect' && dbUser?.student_id) {
+      const act = response.body as JsonRecord;
+      const reflectionText = String((req.body as JsonRecord)?.text ?? '');
+      await this.passportStamp.stamp(ctx, dbUser.student_id, {
+        edu: act.edu as FiveEdu,
+        title: String(act.title),
+        reflection: reflectionText,
+        source: 'activity',
+        sourceRefId: `activity:${params.id}`,
+      });
+    }
+    if (name === 'activityWitness' && dbUser) {
+      const targetStudentId = String((req.body as JsonRecord)?.student_id ?? '');
+      const actSeed = fixtures.ACTIVITIES.find((a) => a.id === params.id);
+      if (targetStudentId && actSeed) {
+        await this.passportStamp.witnessActivity(ctx, targetStudentId, {
+          activityId: params.id,
+          edu: actSeed.edu,
+          title: actSeed.title,
+          witnessName: dbUser.name,
+        });
+      }
+    }
+
+    if (route.method !== 'GET') {
+      await this.syncMockNotices(tenantId);
+    }
+
+    if (CONTENT_ROUTES.has(name)) {
       response.body = await this.decorateContentResponse(name, response.body);
     }
-    if (name === 'homeGet' && response.status < 300 && account) {
-      response.body = await this.decorateHomeResponse(account, response.body, purpose);
-    }
-    if (response.status < 300 && account && ['studentCard', 'assessmentReport', 'caseGet', 'caseList'].includes(name)) {
-      const sensitiveStudent = String((req.query?.student_id ?? params.id ?? '') || 's1');
-      await this.identityDailyService.recordSensitive(account, name, sensitiveStudent);
+
+    // P0-06：仅在个案详情 caseGet 成功返回真实 student.id 时写入当事人隐私访问日志，严禁对 caseList 或回退 's1' 刷日志
+    if (name === 'caseGet' && account) {
+      const realStudentId = (response.body as any)?.student?.id;
+      if (typeof realStudentId === 'string' && realStudentId) {
+        await this.identityDailyService.recordSensitive(account, 'caseGet', realStudentId, {
+          tenantId,
+          purpose: sentPurpose,
+          requestId,
+        });
+      }
     }
 
-    if (AUTH_ROUTES.has(name) && response.status < 300) {
-      const body = await this.issueAccessToken(name, req.body, response.body as JsonRecord);
-      if (eventAccount) await this.appendEvent(eventAccount, route, name, purpose as PurposeCode | null, params, req.query ?? {}, req.body, body);
-      return { status: response.status, body };
+    // 统一持久化审计（写操作 + SENSITIVE_READS）
+    if (dbUser && (route.method !== 'GET' || SENSITIVE_READS.has(name))) {
+      await this.audit.recordPersistent(
+        {
+          actorId: dbUser.id,
+          actorRole: dbUser.roles[0],
+          purpose: route.purpose ?? sentPurpose ?? null,
+          action: `${route.method} ${route.path}`,
+          resourceType: route.path.split('/')[1] || 'route',
+          resourceId: params.id ?? null,
+          result: 'allow',
+          requestId,
+        },
+        { tenantId: dbUser.tenant_id, account: dbUser.account },
+      );
     }
 
-    if (response.status < 300 && route.method !== 'GET' && name !== 'health' && eventAccount) {
-      await this.appendEvent(eventAccount, route, name, purpose as PurposeCode | null, params, req.query ?? {}, req.body, response.body);
+    const eventAccount = account ?? (route.roles === 'public' && route.method !== 'GET' ? 'ops01' : undefined);
+    if (route.method !== 'GET' && eventAccount) {
+      await this.appendEvent(tenantId, eventAccount, route, name, sentPurpose ?? null, params, req.query ?? {}, req.body, response.body);
     }
-    return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
+    return { status: response.status, body: response.body };
   }
 
   private async initialize() {
@@ -201,218 +588,207 @@ export class RuntimeService implements OnModuleDestroy {
       if (process.env.NODE_ENV === 'production') throw new Error('DATABASE_URL must be configured in production');
       return;
     }
-    const client = await this.pool.connect();
-    let rows: { rows: Array<{
-      account: string; route_name: RouteName; purpose: PurposeCode | null; params: Record<string, string>; query: Record<string, unknown>;
-      payload_ciphertext: string; payload_iv: string; payload_tag: string;
-      result_ciphertext: string | null; result_iv: string | null; result_tag: string | null;
-    }> };
     try {
-      await client.query('BEGIN');
-      await client.query(`SELECT set_config('app.tenant_id', 'tenant-demo', true)`);
-      rows = await client.query(`SELECT account, route_name, purpose, params, query, payload_ciphertext, payload_iv, payload_tag, result_ciphertext, result_iv, result_tag FROM app_runtime.events ORDER BY id`);
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
+      const tenantRes = await this.pool.query<{ tenant_code: string }>(`SELECT tenant_code FROM app_runtime.tenant_registry`);
+      const tenants = [...new Set([fixtures.TENANT_ID, ...tenantRes.rows.map((r) => r.tenant_code)])];
+      for (const tenantId of tenants) {
+        await this.replayTenantEvents(tenantId);
+      }
+      this.snapshotInitialMockNotices();
+    } catch (err) {
+      console.warn('[runtime] 初始化历史过渡事件重放警告：', err instanceof Error ? err.message : 'unknown');
     }
+  }
+
+  private async replayTenantEvents(tenantId: string) {
+    if (!this.pool) return;
+    const rows = await withTenantConnection(this.pool, { tenantId }, async (client) => {
+      const r = await client.query<{
+        id: string;
+        account: string;
+        route_name: RouteName;
+        purpose: PurposeCode | null;
+        params: Record<string, string>;
+        query: Record<string, unknown>;
+        payload_ciphertext: string;
+        payload_iv: string;
+        payload_tag: string;
+        result_ciphertext: string | null;
+        result_iv: string | null;
+        result_tag: string | null;
+        key_version: number;
+      }>(
+        `SELECT id::text AS id, account, route_name, purpose, params, query,
+                payload_ciphertext, payload_iv, payload_tag,
+                result_ciphertext, result_iv, result_tag, key_version
+           FROM app_runtime.events
+          WHERE tenant_id = $1
+          ORDER BY id ASC`,
+        [tenantId],
+      );
+      return r.rows;
+    });
+
     const idMap = new Map<string, string>();
-    for (const row of rows.rows) {
-      const body = this.replaceIds(this.decrypt(row.payload_ciphertext, row.payload_iv, row.payload_tag), idMap);
-      const params = this.replaceIds(row.params, idMap);
-      const query = this.replaceIds(row.query, idMap);
-      const result = this.mock.call(row.route_name, { token: AUTH_ROUTES.has(row.route_name) ? undefined : `mock.${row.account}`, purpose: row.purpose, params, query, body });
-      if (result.status >= 300) {
-        const message = `无法重放事件 ${row.route_name}: ${result.status}`;
-        if (process.env.REPLAY_STRICT === 'true' || process.env.NODE_ENV === 'production') throw new Error(message);
-        console.warn(`[runtime] ${message}，已跳过该历史事件`);
+    for (const row of rows) {
+      if (
+        IDENTITY_DAILY_ROUTES.has(row.route_name) ||
+        ASSESSMENT_ROUTES.has(row.route_name) ||
+        SAFETY_ROUTES.has(row.route_name) ||
+        row.route_name === 'checkInCreate'
+      ) {
         continue;
       }
-      if (row.result_ciphertext && row.result_iv && row.result_tag) {
-        const original = this.decrypt(row.result_ciphertext, row.result_iv, row.result_tag);
-        this.collectIds(original, result.body, idMap);
+      try {
+        const rawBody = this.crypto.decrypt(
+          'runtime_events',
+          { ciphertext: row.payload_ciphertext, iv: row.payload_iv, tag: row.payload_tag, keyVersion: row.key_version },
+          { tenantId, table: 'app_runtime.events', recordId: row.id, subjectId: row.account, field: 'payload' },
+        );
+        const parsedBody = rawBody === JSON_NULL ? undefined : JSON.parse(rawBody);
+        const body = this.replaceIds(parsedBody, idMap);
+        const params = this.replaceIds(row.params, idMap);
+        const query = this.replaceIds(row.query, idMap);
+        const result = this.mock.call(row.route_name, {
+          token: AUTH_ROUTES.has(row.route_name) ? undefined : `mock.${row.account}`,
+          purpose: row.purpose,
+          params,
+          query,
+          body,
+        });
+        if (result.status >= 300) {
+          console.warn(`[runtime] 跳过不可重放历史事件 ${row.route_name} (${result.status})`);
+          continue;
+        }
+        if (row.result_ciphertext && row.result_iv && row.result_tag) {
+          const rawRes = this.crypto.decrypt(
+            'runtime_events',
+            { ciphertext: row.result_ciphertext, iv: row.result_iv, tag: row.result_tag, keyVersion: row.key_version },
+            { tenantId, table: 'app_runtime.events', recordId: row.id, subjectId: row.account, field: 'result' },
+          );
+          const original = rawRes === JSON_NULL ? undefined : JSON.parse(rawRes);
+          this.collectIds(original, result.body, idMap);
+        }
+      } catch (err) {
+        console.warn(`[runtime] 跳过无法解密或已淘汰格式的历史事件 #${row.id}:`, err instanceof Error ? err.message : 'unknown');
       }
     }
   }
 
-  private async appendEvent(account: string, route: RouteDef, name: RouteName, purpose: PurposeCode | null | undefined, params: Record<string, string>, query: Record<string, unknown>, body: unknown, responseBody: unknown) {
+  private async appendEvent(
+    tenantId: string,
+    account: string,
+    _route: RouteDef,
+    name: RouteName,
+    purpose: PurposeCode | null,
+    params: Record<string, string>,
+    query: Record<string, unknown>,
+    body: unknown,
+    responseBody: unknown,
+  ) {
     if (!this.pool) return;
-    const user = fixtures.USERS.find((x) => x.account === account);
-    if (!user) return;
-    const encrypted = this.encrypt(body === undefined ? JSON_NULL : JSON.stringify(body));
-    const result = this.encrypt(responseBody === undefined ? JSON_NULL : JSON.stringify(responseBody));
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [user.tenant_id]);
+    await withTenantConnection(this.pool, { tenantId }, async (client) => {
+      const seqRes = await client.query<{ id: string }>(`SELECT nextval('app_runtime.events_id_seq')::text AS id`);
+      const eventId = seqRes.rows[0].id;
+      const encrypted = this.crypto.encrypt('runtime_events', body === undefined ? JSON_NULL : JSON.stringify(body), {
+        tenantId,
+        table: 'app_runtime.events',
+        recordId: eventId,
+        subjectId: account,
+        field: 'payload',
+      });
+      const result = this.crypto.encrypt('runtime_events', responseBody === undefined ? JSON_NULL : JSON.stringify(responseBody), {
+        tenantId,
+        table: 'app_runtime.events',
+        recordId: eventId,
+        subjectId: account,
+        field: 'result',
+      });
       await client.query(
-        `INSERT INTO app_runtime.events (tenant_id, account, route_name, purpose, params, query, payload_ciphertext, payload_iv, payload_tag, result_ciphertext, result_iv, result_tag)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12)`,
-        [user.tenant_id, account, name, purpose ?? null, JSON.stringify(params), JSON.stringify(query), encrypted.ciphertext, encrypted.iv, encrypted.tag, result.ciphertext, result.iv, result.tag],
+        `INSERT INTO app_runtime.events
+           (id, tenant_id, account, route_name, purpose, params, query,
+            payload_ciphertext, payload_iv, payload_tag,
+            result_ciphertext, result_iv, result_tag, key_version)
+         VALUES ($1::bigint, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12, $13, $14)`,
+        [
+          eventId,
+          tenantId,
+          account,
+          name,
+          purpose,
+          JSON.stringify(params),
+          JSON.stringify(query),
+          encrypted.ciphertext,
+          encrypted.iv,
+          encrypted.tag,
+          result.ciphertext,
+          result.iv,
+          result.tag,
+          encrypted.keyVersion,
+        ],
       );
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
-  private accountFromHeader(value: string | string[] | undefined): string | undefined {
-    const header = this.header(value);
-    if (!header?.startsWith('Bearer ')) return undefined;
-    const token = header.slice(7);
-    try {
-      const claims = jwt.verify(token, config.jwtSecret) as Claims;
-      return claims.account;
-    } catch {
-      if (token.startsWith('mock.')) return token.slice(5);
-      return undefined;
-    }
-  }
-
-  private accountForRequest(name: RouteName, body: unknown): string | undefined {
-    const b = (body ?? {}) as JsonRecord;
-    if (name === 'authWechatLogin') {
-      const code = String(b.code ?? '');
-      return code.startsWith('guardian') ? 'parent01' : code.startsWith('new') ? 'student02' : 'student01';
-    }
-    if (name === 'authDevLogin' || name === 'authPasswordLogin') return String(b.account ?? '') || undefined;
-    return undefined;
-  }
-
-  private async issueAccessToken(name: RouteName, body: unknown, response: JsonRecord): Promise<JsonRecord> {
-    const b = (body ?? {}) as JsonRecord;
-    const account = name === 'authWechatLogin'
-      ? String(b.code ?? '').startsWith('guardian') ? 'parent01' : String(b.code ?? '').startsWith('new') ? 'student02' : 'student01'
-      : String(b.account ?? '');
-    const user = fixtures.USERS.find((x) => x.account === account);
-    if (!user) return response;
-    const refreshToken = randomUUID();
-    const claims: Claims = {
+  private buildClaims(user: DirectoryUserRow): AuthTokenClaims {
+    return {
       sub: user.id,
-      account: user.account,
+      tid: user.tenant_id,
       tenant_id: user.tenant_id,
+      account: user.account,
       roles: user.roles,
+      purpose: user.purposes,
       purposes: user.purposes,
       jti: randomUUID(),
     };
-    await this.persistRefreshToken(user.tenant_id, user.account, refreshToken);
+  }
+
+  private async issueAccessToken(name: RouteName, body: unknown, response: JsonRecord, tenantId: string): Promise<JsonRecord> {
+    const b = (body ?? {}) as JsonRecord;
+    const account =
+      name === 'authWechatLogin'
+        ? String(b.code ?? '').startsWith('guardian')
+          ? 'parent01'
+          : String(b.code ?? '').startsWith('new')
+            ? 'student02'
+            : 'student01'
+        : String(b.account ?? '');
+    const user = await this.directory.findUserByAccount({ tenantId }, account);
+    if (!user) return response;
+    const claims = this.buildClaims(user);
+    const { refreshToken } = await this.refreshTokens.issue({ tenantId: user.tenant_id, userId: user.id }, user.account, config.refreshTtlSec);
     return {
       ...response,
-      access_token: jwt.sign(claims, config.jwtSecret, { expiresIn: config.accessTtlSec }),
+      access_token: jwt.sign(claims, config.jwtSecret, { algorithm: 'HS256', expiresIn: config.accessTtlSec }),
       refresh_token: refreshToken,
       expires_in: config.accessTtlSec,
     };
   }
 
-  private async persistRefreshToken(tenantId: string, account: string, refreshToken: string) {
-    if (!this.pool) return;
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]);
-      await client.query(
-        `INSERT INTO app_runtime.refresh_tokens (tenant_id, account, token_hash, expires_at)
-         VALUES ($1, $2, $3, now() + ($4 * interval '1 second'))`,
-        [tenantId, account, createHash('sha256').update(refreshToken).digest('hex'), config.refreshTtlSec],
-      );
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
+  private async decorateContentCards(cards: JsonRecord[]): Promise<JsonRecord[]> {
+    if (!this.pool || !cards.length) return cards;
+    const ids = [...new Set(cards.map((card) => String(card.id ?? '')).filter(Boolean))];
+    if (!ids.length) return cards;
+    const result = await this.pool.query(
+      `SELECT content_id, external_url, source_verified, discover_kind, audience_stages, deadline, location
+         FROM cnt.content_discovery
+        WHERE content_id = ANY($1::text[])`,
+      [ids],
+    );
+    const metadata = new Map(result.rows.map((row) => [String(row.content_id), row]));
+    for (const card of cards) {
+      const row = metadata.get(String(card.id));
+      if (!row) continue;
+      card.source_verified = row.source_verified;
+      card.discover_kind = row.discover_kind;
+      card.audience_stages = row.audience_stages ?? [];
+      if (row.source_verified) card.external_url = row.external_url;
+      if (row.deadline) card.deadline = new Date(row.deadline).toISOString();
+      if (row.location) card.location = row.location;
     }
+    return cards;
   }
 
-  private async persistCheckIn(account: string, body: unknown, responseBody: unknown) {
-    if (!this.pool) return;
-    const user = fixtures.USERS.find((x) => x.account === account);
-    if (!user?.student_id || !responseBody || typeof responseBody !== 'object') return;
-    const response = responseBody as JsonRecord;
-    const payload = (body ?? {}) as JsonRecord;
-    const createdAt = String(response.created_at ?? new Date().toISOString());
-    const clientId = payload.client_id == null ? null : String(payload.client_id);
-    const note = response.note == null ? null : this.encrypt(String(response.note));
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [user.tenant_id]);
-      await client.query(
-        `INSERT INTO app_runtime.check_ins (id, tenant_id, account, student_id, client_id, mood, note_ciphertext, note_iv, note_tag, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz)
-         ON CONFLICT (id) DO NOTHING`,
-        [String(response.id), user.tenant_id, account, user.student_id, clientId, String(response.mood), note?.ciphertext ?? null, note?.iv ?? null, note?.tag ?? null, createdAt],
-      );
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
-  private async mergePersistedCheckIns(account: string, body: unknown) {
-    if (!this.pool || !body || typeof body !== 'object') return body;
-    const user = fixtures.USERS.find((x) => x.account === account);
-    if (!user?.student_id) return body;
-    const current = body as JsonRecord;
-    const items = Array.isArray(current.items) ? current.items as JsonRecord[] : [];
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [user.tenant_id]);
-      const rows = await client.query(
-        `SELECT id, mood, note_ciphertext, note_iv, note_tag, created_at FROM app_runtime.check_ins
-         WHERE tenant_id = $1 AND student_id = $2 ORDER BY created_at DESC`,
-        [user.tenant_id, user.student_id],
-      );
-      await client.query('COMMIT');
-      const seen = new Set(items.map((item) => String(item.id)));
-      const persisted = rows.rows
-        .filter((row) => !seen.has(String(row.id)))
-        .map((row) => {
-          let note: string | undefined;
-          if (row.note_ciphertext && row.note_iv && row.note_tag) note = this.decryptText(row.note_ciphertext, row.note_iv, row.note_tag);
-          return { id: row.id, mood: row.mood, ...(note == null ? {} : { note }), created_at: new Date(row.created_at).toISOString() };
-        });
-      const limit = Math.min(Number((current as JsonRecord).limit) || 20, 100);
-      const merged = [...items, ...persisted].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
-      return { ...current, items: merged.slice(0, limit), next_cursor: merged.length > limit ? String(limit) : null };
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
-  private checkInActor(account: string | undefined, purpose: string | undefined): CheckInActor {
-    const user = fixtures.USERS.find((candidate) => candidate.account === account);
-    if (!user) throw new Problem(401, 'UNAUTHENTICATED', '未登录');
-    if (!user.roles.includes('student' as Role)) throw new Problem(403, 'FORBIDDEN', '当前角色无权访问');
-    if (purpose !== 'PUR-01' || !user.purposes.includes('PUR-01' as PurposeCode)) throw new Problem(403, 'PURPOSE_DENIED', '目的码不允许');
-    return { account: user.account, tenantId: user.tenant_id, userId: user.id, studentId: user.student_id, roles: user.roles, purposes: user.purposes };
-  }
-
-  private async decorateHomeResponse(account: string, body: unknown, purpose: string | undefined) {
-    if (!body || typeof body !== 'object') return body;
-    const user = fixtures.USERS.find((candidate) => candidate.account === account);
-    if (!user?.student_id || purpose !== 'PUR-01') return body;
-    const actor: CheckInActor = { account: user.account, tenantId: user.tenant_id, userId: user.id, studentId: user.student_id, roles: user.roles, purposes: user.purposes };
-    const latest = await this.checkInService.latest(actor);
-    return { ...(body as JsonRecord), today_check_in: latest };
-  }
-
-  /**
-   * 将发现流的外部来源元数据附加到契约内容卡片。
-   * 元数据单独存储，只有完成 source_verified 的导入记录才会带上外链。
-   */
   private async decorateContentResponse(name: RouteName, body: unknown) {
     if (!this.pool || !body || typeof body !== 'object') return body;
     const root = body as JsonRecord;
@@ -430,57 +806,16 @@ export class RuntimeService implements OnModuleDestroy {
         }
       }
     }
-    const ids = [...new Set(cards.map((card) => String(card.id ?? '')).filter(Boolean))];
-    if (!ids.length) return body;
-    const client = await this.pool.connect();
-    try {
-      const result = await client.query(
-        `SELECT content_id, external_url, source_verified, discover_kind, audience_stages, deadline, location
-         FROM cnt.content_discovery WHERE content_id = ANY($1::text[])`,
-        [ids],
-      );
-      const metadata = new Map(result.rows.map((row) => [String(row.content_id), row]));
-      for (const card of cards) {
-        const row = metadata.get(String(card.id));
-        if (!row) continue;
-        card.source_verified = row.source_verified;
-        card.discover_kind = row.discover_kind;
-        card.audience_stages = row.audience_stages ?? [];
-        // 未经审核的抓取候选只展示分类，不向学生暴露外链。
-        if (row.source_verified) card.external_url = row.external_url;
-        if (row.deadline) card.deadline = new Date(row.deadline).toISOString();
-        if (row.location) card.location = row.location;
-      }
-      return body;
-    } finally {
-      client.release();
-    }
-  }
-
-  private encrypt(text: string) {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.key, iv);
-    const ciphertext = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]).toString('base64');
-    return { ciphertext, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') };
-  }
-
-  private decrypt(ciphertext: string, iv: string, tag: string) {
-    const decipher = createDecipheriv('aes-256-gcm', this.key, Buffer.from(iv, 'base64'));
-    decipher.setAuthTag(Buffer.from(tag, 'base64'));
-    const text = Buffer.concat([decipher.update(Buffer.from(ciphertext, 'base64')), decipher.final()]).toString('utf8');
-    return text === JSON_NULL ? undefined : JSON.parse(text);
-  }
-
-  private decryptText(ciphertext: string, iv: string, tag: string) {
-    const decipher = createDecipheriv('aes-256-gcm', this.key, Buffer.from(iv, 'base64'));
-    decipher.setAuthTag(Buffer.from(tag, 'base64'));
-    return Buffer.concat([decipher.update(Buffer.from(ciphertext, 'base64')), decipher.final()]).toString('utf8');
+    await this.decorateContentCards(cards);
+    return body;
   }
 
   private replaceIds<T>(value: T, idMap: Map<string, string>): T {
     if (typeof value === 'string') return (idMap.get(value) ?? value) as T;
     if (Array.isArray(value)) return value.map((item) => this.replaceIds(item, idMap)) as T;
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value as JsonRecord).map(([k, v]) => [k, this.replaceIds(v, idMap)])) as T;
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value as JsonRecord).map(([k, v]) => [k, this.replaceIds(v, idMap)])) as T;
+    }
     return value;
   }
 
@@ -494,11 +829,17 @@ export class RuntimeService implements OnModuleDestroy {
       return;
     }
     if (original && replayed && typeof original === 'object' && typeof replayed === 'object') {
-      for (const key of Object.keys(original as JsonRecord)) this.collectIds((original as JsonRecord)[key], (replayed as JsonRecord)[key], idMap);
+      for (const key of Object.keys(original as JsonRecord)) {
+        this.collectIds((original as JsonRecord)[key], (replayed as JsonRecord)[key], idMap);
+      }
     }
   }
 
   private header(value: string | string[] | undefined): string | undefined {
     return Array.isArray(value) ? value[0] : value;
+  }
+
+  formatProblem(err: Problem, requestId?: string) {
+    return formatProblemBody(err, requestId);
   }
 }

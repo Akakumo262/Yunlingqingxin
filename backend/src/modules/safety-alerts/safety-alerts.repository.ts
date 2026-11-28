@@ -1,18 +1,102 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
+import { fixtures } from '@yunling/contracts/dist/mock';
+import type { SupervisionItem } from '@yunling/contracts';
+import { CryptoEnvelopeService } from '../../common/crypto-envelope';
 import { withTenantConnection, type TenantCtx } from '../../infra/db';
+
 export type { TenantCtx } from '../../infra/db';
 
 export type SupportLevel = 'L0' | 'L1' | 'L2' | 'L3';
 export type AlertStatus = 'open' | 'acked' | 'escalated' | 'converted' | 'dismissed';
 export type SignalSource = 'one_click_help' | 'check_in_rule' | 'assessment_rule' | 'teacher_observation' | 'ai_guardrail';
 export type Channel = 'in_app' | 'sms' | 'phone' | 'wechat';
-export interface SignalRow { id: string; tenant_id: string; student_id: string; source: SignalSource; message: string | null; created_at: string; }
-export interface AlertRow { id: string; tenant_id: string; signal_id: string; student_id: string; level: SupportLevel; status: AlertStatus; source: SignalSource; reason: string; due_at: string; created_at: string; contact_target?: string; acked_by?: string; acked_at?: string; dismissed_reason?: string; upgraded_at?: string; }
-export interface DeliveryRow { id: string; tenant_id: string; alert_id: string; role: string; channel: Channel; status: 'sent' | 'calling' | 'failed'; created_at: string; }
-export interface ObservationRow { id: string; tenant_id: string; student_id: string; scene: string; dimensions: string[]; note_ciphertext: string; note_iv: string; note_tag: string; next_step: string; teacher_name: string; created_at: string; }
-export interface RuleRow { id: string; tenant_id: string; name: string; description: string; source: SignalSource; level: SupportLevel; enabled: boolean; hits_30d: number; dismissed_30d: number; }
-export interface SupervisionRow { id: string; tenant_id: string; alert_id: string; reason: string; created_at: string; }
+
+export interface SignalRow {
+  id: string;
+  tenant_id: string;
+  student_id: string;
+  source: SignalSource;
+  message_ciphertext?: string | null;
+  message_iv?: string | null;
+  message_tag?: string | null;
+  key_version: number;
+  created_at: string;
+}
+
+export interface AlertRow {
+  id: string;
+  tenant_id: string;
+  signal_id: string;
+  student_id: string;
+  level: SupportLevel;
+  status: AlertStatus;
+  source: SignalSource;
+  rule_id?: string | null;
+  reason_ciphertext: string;
+  reason_iv: string;
+  reason_tag: string;
+  dismissed_reason_ciphertext?: string | null;
+  dismissed_reason_iv?: string | null;
+  dismissed_reason_tag?: string | null;
+  key_version: number;
+  due_at: string;
+  created_at: string;
+  contact_target?: string | null;
+  acked_by?: string | null;
+  acked_at?: string | null;
+  upgraded_at?: string | null;
+}
+
+export interface DeliveryRow {
+  id: string;
+  tenant_id: string;
+  alert_id: string;
+  role: string;
+  channel: Channel;
+  status: 'sent' | 'calling' | 'failed';
+  created_at: string;
+}
+
+export interface ObservationRow {
+  id: string;
+  tenant_id: string;
+  student_id: string;
+  scene: string;
+  dimensions: string[];
+  note_ciphertext: string;
+  note_iv: string;
+  note_tag: string;
+  key_version: number;
+  next_step: string;
+  teacher_name: string;
+  created_at: string;
+}
+
+export interface RuleRow {
+  id: string;
+  tenant_id: string;
+  name: string;
+  description: string;
+  source: SignalSource;
+  level: SupportLevel;
+  enabled: boolean;
+  hits_30d: number;
+  dismissed_30d: number;
+}
+
+export interface SupervisionRow {
+  id: string;
+  tenant_id: string;
+  alert_id: string | null;
+  school_name: string;
+  kind: SupervisionItem['kind'];
+  detail: string;
+  reason: string;
+  since: string;
+  status: SupervisionItem['status'];
+  created_at: string;
+}
 
 export class SafetyAlertsRepository {
   private readonly signals = new Map<string, SignalRow>();
@@ -21,64 +105,689 @@ export class SafetyAlertsRepository {
   private readonly observations = new Map<string, ObservationRow>();
   private readonly rules = new Map<string, RuleRow>();
   private readonly supervision: SupervisionRow[] = [];
-  private readonly key: Buffer;
-  constructor(private readonly pool: Pool | null, encryptionKey = 'local-development-data-key-change-me') {
-    this.key = createHash('sha256').update(encryptionKey).digest();
-    const seeds: Array<[string, string, SignalSource, SupportLevel, boolean]> = [
-      ['rr1', '学生主动求助', 'one_click_help', 'L3', true], ['rr2', '助手安全表达', 'ai_guardrail', 'L3', true],
-      ['rr3', '连续多次心情偏低', 'check_in_rule', 'L1', true], ['rr4', '状态问卷结果偏低', 'assessment_rule', 'L1', true],
-      ['rr5', '班主任请心理老师接手', 'teacher_observation', 'L1', true], ['rr6', '教师主动上报', 'teacher_observation', 'L1', true],
-      ['rr7', '长时间没有记录', 'check_in_rule', 'L0', false],
-    ];
-    for (const [id, name, source, level, enabled] of seeds) this.rules.set(this.k('tenant-demo', id), { id, tenant_id: 'tenant-demo', name, description: `${name}触发后通知相关老师`, source, level, enabled, hits_30d: 0, dismissed_30d: 0 });
-  }
-  private k(tenant: string, id: string) { return `${tenant}:${id}`; }
-  encrypt(value: string) { const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', this.key, iv); return { ciphertext: Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]).toString('base64'), iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') }; }
-  decrypt(ciphertext: string, iv: string, tag: string) { const decipher = createDecipheriv('aes-256-gcm', this.key, Buffer.from(iv, 'base64')); decipher.setAuthTag(Buffer.from(tag, 'base64')); return Buffer.concat([decipher.update(Buffer.from(ciphertext, 'base64')), decipher.final()]).toString('utf8'); }
-  private async pg<T>(ctx: TenantCtx, fn: (client: any) => Promise<T>) { if (!this.pool) return undefined as T; return withTenantConnection(this.pool, ctx, fn); }
-  async createSignal(ctx: TenantCtx, input: { studentId: string; source: SignalSource; message?: string | null }) {
-    const now = new Date().toISOString(); const row: SignalRow = { id: `sg-${randomUUID()}`, tenant_id: ctx.tenantId, student_id: input.studentId, source: input.source, message: input.message ?? null, created_at: now }; this.signals.set(this.k(ctx.tenantId, row.id), row);
-    await this.pg(ctx, c => c.query(`INSERT INTO app_runtime.safety_signals(id,tenant_id,student_id,source,message,created_at) VALUES($1,$2,$3,$4,$5,$6)`, [row.id, row.tenant_id, row.student_id, row.source, row.message, row.created_at]).then(() => undefined)); return row;
-  }
-  async createAlert(ctx: TenantCtx, input: { signalId: string; studentId: string; level: SupportLevel; source: SignalSource; reason: string; dueAt: string; contactTarget?: string }) {
-    const now = new Date().toISOString(); const row: AlertRow = { id: `al-${randomUUID()}`, tenant_id: ctx.tenantId, signal_id: input.signalId, student_id: input.studentId, level: input.level, status: 'open', source: input.source, reason: input.reason, due_at: input.dueAt, created_at: now, contact_target: input.contactTarget }; this.alerts.set(this.k(ctx.tenantId, row.id), row);
-    await this.pg(ctx, c => c.query(`INSERT INTO app_runtime.safety_alerts(id,tenant_id,signal_id,student_id,level,status,source,reason,due_at,created_at,contact_target) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [row.id,row.tenant_id,row.signal_id,row.student_id,row.level,row.status,row.source,row.reason,row.due_at,row.created_at,row.contact_target ?? null]).then(() => undefined)); return row;
-  }
-  async listAlerts(ctx: TenantCtx, studentIds?: string[], status?: string) { if (!this.pool) return [...this.alerts.values()].filter(x => x.tenant_id === ctx.tenantId && (!studentIds || studentIds.includes(x.student_id)) && (!status || x.status === status)).sort((a,b) => b.created_at.localeCompare(a.created_at)); return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_alerts WHERE tenant_id=$1 AND ($2::text[] IS NULL OR student_id=ANY($2)) AND ($3::text IS NULL OR status=$3) ORDER BY created_at DESC',[ctx.tenantId,studentIds?.length ? studentIds : null,status ?? null])) as { rows: AlertRow[] }).rows) ?? []; }
-  async findAlert(ctx: TenantCtx, id: string) { if (!this.pool) return this.alerts.get(this.k(ctx.tenantId,id)) ?? null; return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_alerts WHERE tenant_id=$1 AND id=$2',[ctx.tenantId,id])) as { rows: AlertRow[] }).rows[0] ?? null) ?? null; }
-  async updateAlert(ctx: TenantCtx, row: AlertRow) { this.alerts.set(this.k(ctx.tenantId,row.id),row); await this.pg(ctx,c=>c.query(`UPDATE app_runtime.safety_alerts SET level=$3,status=$4,acked_by=$5,acked_at=$6,dismissed_reason=$7,upgraded_at=$8 WHERE tenant_id=$1 AND id=$2`,[ctx.tenantId,row.id,row.level,row.status,row.acked_by ?? null,row.acked_at ?? null,row.dismissed_reason ?? null,row.upgraded_at ?? null]).then(()=>undefined)); return row; }
-  async addDelivery(ctx: TenantCtx, input: Omit<DeliveryRow,'id'|'created_at'|'tenant_id'>) { const row: DeliveryRow={...input,id:`dl-${randomUUID()}`,tenant_id:ctx.tenantId,created_at:new Date().toISOString()}; this.deliveries.push(row); await this.pg(ctx,c=>c.query(`INSERT INTO app_runtime.safety_deliveries(id,tenant_id,alert_id,role,channel,status,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,[row.id,row.tenant_id,row.alert_id,row.role,row.channel,row.status,row.created_at]).then(()=>undefined)); return row; }
-  async deliveriesFor(ctx: TenantCtx, alertId: string) {
-    if (!this.pool) return this.deliveries.filter(x=>x.tenant_id===ctx.tenantId&&x.alert_id===alertId);
-    return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_deliveries WHERE tenant_id=$1 AND alert_id=$2 ORDER BY created_at',[ctx.tenantId, alertId])) as { rows: DeliveryRow[] }).rows) ?? [];
-  }
-  async addObservation(ctx: TenantCtx, input: Omit<ObservationRow,'id'|'tenant_id'|'created_at'|'note_ciphertext'|'note_iv'|'note_tag'> & { note: string }) { const encrypted=this.encrypt(input.note); const row: ObservationRow={...input,id:`ob-${randomUUID()}`,tenant_id:ctx.tenantId,created_at:new Date().toISOString(),note_ciphertext:encrypted.ciphertext,note_iv:encrypted.iv,note_tag:encrypted.tag}; this.observations.set(this.k(ctx.tenantId,row.id),row); await this.pg(ctx,c=>c.query(`INSERT INTO app_runtime.safety_observations(id,tenant_id,student_id,scene,dimensions,note_ciphertext,note_iv,note_tag,next_step,teacher_name,created_at) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10,$11)`,[row.id,row.tenant_id,row.student_id,row.scene,JSON.stringify(row.dimensions),row.note_ciphertext,row.note_iv,row.note_tag,row.next_step,row.teacher_name,row.created_at]).then(()=>undefined)); return row; }
-  listObservations(ctx: TenantCtx, studentId?: string) {
-    if (!this.pool) return [...this.observations.values()].filter(x=>x.tenant_id===ctx.tenantId&&(!studentId||x.student_id===studentId)).sort((a,b)=>b.created_at.localeCompare(a.created_at));
-    return this.pg(ctx, async c => {
-      const result = await c.query('SELECT * FROM app_runtime.safety_observations WHERE tenant_id=$1 AND ($2::text IS NULL OR student_id=$2) ORDER BY created_at DESC',[ctx.tenantId,studentId ?? null]);
-      return (result.rows as ObservationRow[]).map(row => ({ ...row, dimensions: Array.isArray(row.dimensions) ? row.dimensions : JSON.parse(String(row.dimensions)) }));
-    }) ?? [];
-  }
-  decryptObservation(row: ObservationRow) { return this.decrypt(row.note_ciphertext,row.note_iv,row.note_tag); }
-  listRules(ctx: TenantCtx) {
-    if (!this.pool) return [...this.rules.values()].filter(x=>x.tenant_id===ctx.tenantId);
-    return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_rules WHERE tenant_id=$1 ORDER BY id',[ctx.tenantId])) as { rows: RuleRow[] }).rows) ?? [];
-  }
-  async updateRule(ctx: TenantCtx,id:string,enabled:boolean) {
-    if (this.pool) {
-      const row = await this.pg(ctx, async c => ((await c.query('UPDATE app_runtime.safety_rules SET enabled=$3 WHERE tenant_id=$1 AND id=$2 RETURNING *',[ctx.tenantId,id,enabled])) as { rows: RuleRow[] }).rows[0] ?? null);
-      if (row) this.rules.set(this.k(ctx.tenantId,id), row);
-      return row;
+  private readonly tenantSet = new Set<string>([fixtures.TENANT_ID]);
+  private readonly seededRuleTenants = new Set<string>();
+  public readonly crypto: CryptoEnvelopeService;
+
+  constructor(
+    private readonly pool: Pool | null,
+    cryptoOrKey: CryptoEnvelopeService | string = 'local-development-data-key-change-me',
+  ) {
+    this.crypto =
+      cryptoOrKey instanceof CryptoEnvelopeService
+        ? cryptoOrKey
+        : new CryptoEnvelopeService(cryptoOrKey);
+    this.seedMemoryRules(fixtures.TENANT_ID);
+    for (const sv of fixtures.SUPERVISIONS) {
+      this.supervision.push({
+        id: sv.id,
+        tenant_id: fixtures.TENANT_ID,
+        alert_id: null,
+        school_name: sv.school_name,
+        kind: sv.kind,
+        detail: sv.detail,
+        reason: sv.detail,
+        since: sv.since,
+        status: sv.status,
+        created_at: new Date().toISOString(),
+      });
     }
-    const row=this.rules.get(this.k(ctx.tenantId,id)) ?? null;
-    if(row) row.enabled=enabled;
+  }
+
+  private k(tenant: string, id: string) {
+    return `${tenant}:${id}`;
+  }
+
+  private seedMemoryRules(tenantId: string) {
+    for (const r of fixtures.RISK_RULES) {
+      const key = this.k(tenantId, r.id);
+      if (!this.rules.has(key)) {
+        this.rules.set(key, {
+          id: r.id,
+          tenant_id: tenantId,
+          name: r.name,
+          description: r.description,
+          source: r.source,
+          level: r.level,
+          enabled: r.enabled,
+          hits_30d: r.hits_30d,
+          dismissed_30d: r.dismissed_30d,
+        });
+      }
+    }
+  }
+
+  private async ensureRules(ctx: TenantCtx): Promise<void> {
+    this.tenantSet.add(ctx.tenantId);
+    this.seedMemoryRules(ctx.tenantId);
+    if (!this.pool || this.seededRuleTenants.has(ctx.tenantId)) return;
+    await withTenantConnection(this.pool, ctx, async (c) => {
+      await c.query(`INSERT INTO app_runtime.tenant_registry (tenant_code) VALUES ($1) ON CONFLICT (tenant_code) DO NOTHING`, [ctx.tenantId]);
+      for (const r of fixtures.RISK_RULES) {
+        await c.query(
+          `INSERT INTO app_runtime.safety_rules (tenant_id, id, name, description, source, level, enabled, hits_30d, dismissed_30d)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (tenant_id, id) DO NOTHING`,
+          [ctx.tenantId, r.id, r.name, r.description, r.source, r.level, r.enabled, r.hits_30d, r.dismissed_30d],
+        );
+      }
+      if (ctx.tenantId === fixtures.TENANT_ID) {
+        for (const sv of fixtures.SUPERVISIONS) {
+          await c.query(
+            `INSERT INTO app_runtime.safety_supervisions (tenant_id, id, alert_id, school_name, kind, detail, reason, since, status)
+             VALUES ($1, $2, NULL, $3, $4, $5, $5, $6::date, $7)
+             ON CONFLICT (tenant_id, id) DO NOTHING`,
+            [ctx.tenantId, sv.id, sv.school_name, sv.kind, sv.detail, sv.since, sv.status],
+          );
+        }
+      }
+      this.seededRuleTenants.add(ctx.tenantId);
+    });
+  }
+
+  decryptSignalMessage(row: SignalRow): string | null {
+    if (!row.message_ciphertext || !row.message_iv || !row.message_tag) return null;
+    return this.crypto.decrypt(
+      'safety_alerts',
+      { ciphertext: row.message_ciphertext, iv: row.message_iv, tag: row.message_tag, keyVersion: row.key_version },
+      { tenantId: row.tenant_id, table: 'app_runtime.safety_signals', recordId: row.id, subjectId: row.student_id, field: 'message' },
+    );
+  }
+
+  decryptAlertReason(row: AlertRow): string {
+    return this.crypto.decrypt(
+      'safety_alerts',
+      { ciphertext: row.reason_ciphertext, iv: row.reason_iv, tag: row.reason_tag, keyVersion: row.key_version },
+      { tenantId: row.tenant_id, table: 'app_runtime.safety_alerts', recordId: row.id, subjectId: row.student_id, field: 'reason' },
+    );
+  }
+
+  decryptDismissedReason(row: AlertRow): string | null {
+    if (!row.dismissed_reason_ciphertext || !row.dismissed_reason_iv || !row.dismissed_reason_tag) return null;
+    return this.crypto.decrypt(
+      'safety_alerts',
+      {
+        ciphertext: row.dismissed_reason_ciphertext,
+        iv: row.dismissed_reason_iv,
+        tag: row.dismissed_reason_tag,
+        keyVersion: row.key_version,
+      },
+      { tenantId: row.tenant_id, table: 'app_runtime.safety_alerts', recordId: row.id, subjectId: row.student_id, field: 'dismissed_reason' },
+    );
+  }
+
+  decryptObservation(row: ObservationRow): string {
+    return this.crypto.decrypt(
+      'safety_alerts',
+      { ciphertext: row.note_ciphertext, iv: row.note_iv, tag: row.note_tag, keyVersion: row.key_version ?? 1 },
+      { tenantId: row.tenant_id, table: 'app_runtime.safety_observations', recordId: row.id, subjectId: row.student_id, field: 'note' },
+    );
+  }
+
+  async createSignal(ctx: TenantCtx, input: { studentId: string; source: SignalSource; message?: string | null }): Promise<SignalRow> {
+    this.tenantSet.add(ctx.tenantId);
+    const id = `sg-${randomUUID()}`;
+    const now = new Date().toISOString();
+    const enc =
+      input.message != null && input.message !== ''
+        ? this.crypto.encrypt('safety_alerts', input.message, {
+            tenantId: ctx.tenantId,
+            table: 'app_runtime.safety_signals',
+            recordId: id,
+            subjectId: input.studentId,
+            field: 'message',
+          })
+        : null;
+
+    const row: SignalRow = {
+      id,
+      tenant_id: ctx.tenantId,
+      student_id: input.studentId,
+      source: input.source,
+      message_ciphertext: enc?.ciphertext ?? null,
+      message_iv: enc?.iv ?? null,
+      message_tag: enc?.tag ?? null,
+      key_version: enc?.keyVersion ?? this.crypto.currentVersion,
+      created_at: now,
+    };
+    this.signals.set(this.k(ctx.tenantId, row.id), row);
+
+    if (this.pool) {
+      await withTenantConnection(this.pool, ctx, async (c) => {
+        await c.query(`INSERT INTO app_runtime.tenant_registry (tenant_code) VALUES ($1) ON CONFLICT (tenant_code) DO NOTHING`, [ctx.tenantId]);
+        await c.query(
+          `INSERT INTO app_runtime.safety_signals
+             (id, tenant_id, student_id, source, message_ciphertext, message_iv, message_tag, key_version, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz)`,
+          [row.id, row.tenant_id, row.student_id, row.source, row.message_ciphertext, row.message_iv, row.message_tag, row.key_version, row.created_at],
+        );
+      });
+    }
     return row;
   }
-  async addSupervision(ctx: TenantCtx, alertId: string, reason: string) { const row={id:`sup-${randomUUID()}`,tenant_id:ctx.tenantId,alert_id:alertId,reason,created_at:new Date().toISOString()}; this.supervision.push(row); await this.pg(ctx,c=>c.query(`INSERT INTO app_runtime.safety_supervisions(id,tenant_id,alert_id,reason,created_at) VALUES($1,$2,$3,$4,$5)`,[row.id,row.tenant_id,row.alert_id,row.reason,row.created_at]).then(()=>undefined)); return row; }
-  async listSupervisions(ctx: TenantCtx) {
-    if (!this.pool) return this.supervision.filter(x=>x.tenant_id===ctx.tenantId);
-    return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_supervisions WHERE tenant_id=$1 ORDER BY created_at',[ctx.tenantId])) as { rows: SupervisionRow[] }).rows) ?? [];
+
+  async createAlert(
+    ctx: TenantCtx,
+    input: {
+      signalId: string;
+      studentId: string;
+      level: SupportLevel;
+      source: SignalSource;
+      ruleId?: string;
+      reason: string;
+      dueAt: string;
+      contactTarget?: string;
+    },
+  ): Promise<AlertRow> {
+    this.tenantSet.add(ctx.tenantId);
+    const id = `al-${randomUUID()}`;
+    const now = new Date().toISOString();
+    const encReason = this.crypto.encrypt('safety_alerts', input.reason, {
+      tenantId: ctx.tenantId,
+      table: 'app_runtime.safety_alerts',
+      recordId: id,
+      subjectId: input.studentId,
+      field: 'reason',
+    });
+
+    const row: AlertRow = {
+      id,
+      tenant_id: ctx.tenantId,
+      signal_id: input.signalId,
+      student_id: input.studentId,
+      level: input.level,
+      status: 'open',
+      source: input.source,
+      rule_id: input.ruleId ?? null,
+      reason_ciphertext: encReason.ciphertext,
+      reason_iv: encReason.iv,
+      reason_tag: encReason.tag,
+      key_version: encReason.keyVersion,
+      due_at: input.dueAt,
+      created_at: now,
+      contact_target: input.contactTarget ?? null,
+    };
+    this.alerts.set(this.k(ctx.tenantId, row.id), row);
+
+    if (this.pool) {
+      await withTenantConnection(this.pool, ctx, async (c) => {
+        await c.query(`INSERT INTO app_runtime.tenant_registry (tenant_code) VALUES ($1) ON CONFLICT (tenant_code) DO NOTHING`, [ctx.tenantId]);
+        await c.query(
+          `INSERT INTO app_runtime.safety_alerts
+             (id, tenant_id, signal_id, student_id, level, status, source, rule_id,
+              reason_ciphertext, reason_iv, reason_tag, key_version, due_at, created_at, contact_target)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::timestamptz, $14::timestamptz, $15)`,
+          [
+            row.id,
+            row.tenant_id,
+            row.signal_id,
+            row.student_id,
+            row.level,
+            row.status,
+            row.source,
+            row.rule_id,
+            row.reason_ciphertext,
+            row.reason_iv,
+            row.reason_tag,
+            row.key_version,
+            row.due_at,
+            row.created_at,
+            row.contact_target,
+          ],
+        );
+      });
+    }
+    return row;
   }
-  knownTenants() { return [...new Set(['tenant-demo', ...[...this.alerts.values()].map(x => x.tenant_id)])]; }
+
+  private normalizeAlertRow(row: any): AlertRow {
+    return {
+      ...row,
+      due_at: new Date(row.due_at).toISOString(),
+      created_at: new Date(row.created_at).toISOString(),
+      acked_at: row.acked_at ? new Date(row.acked_at).toISOString() : undefined,
+      upgraded_at: row.upgraded_at ? new Date(row.upgraded_at).toISOString() : undefined,
+      contact_target: row.contact_target ?? undefined,
+      acked_by: row.acked_by ?? undefined,
+    };
+  }
+
+  async listAlerts(ctx: TenantCtx, studentIds?: string[], status?: string): Promise<AlertRow[]> {
+    if (studentIds && studentIds.length === 0) return [];
+    if (!this.pool) {
+      return [...this.alerts.values()]
+        .filter((x) => x.tenant_id === ctx.tenantId && (!studentIds || studentIds.includes(x.student_id)) && (!status || x.status === status))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    }
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `SELECT * FROM app_runtime.safety_alerts
+          WHERE tenant_id = $1
+            AND ($2::text[] IS NULL OR student_id = ANY($2))
+            AND ($3::text IS NULL OR status = $3)
+          ORDER BY created_at DESC`,
+        [ctx.tenantId, studentIds ?? null, status ?? null],
+      );
+      return r.rows.map((row) => this.normalizeAlertRow(row));
+    });
+  }
+
+  async findAlert(ctx: TenantCtx, id: string): Promise<AlertRow | null> {
+    if (!this.pool) return this.alerts.get(this.k(ctx.tenantId, id)) ?? null;
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(`SELECT * FROM app_runtime.safety_alerts WHERE tenant_id = $1 AND id = $2`, [ctx.tenantId, id]);
+      return r.rows[0] ? this.normalizeAlertRow(r.rows[0]) : null;
+    });
+  }
+
+  async transitionAlert(
+    ctx: TenantCtx,
+    row: AlertRow,
+    patch: {
+      allowedStatuses: AlertStatus[];
+      status: AlertStatus;
+      level?: SupportLevel;
+      ackedBy?: string;
+      ackedAt?: string;
+      dismissedReason?: string;
+      upgradedAt?: string;
+    },
+  ): Promise<AlertRow | null> {
+    const dismissedEnc =
+      patch.dismissedReason != null
+        ? this.crypto.encrypt('safety_alerts', patch.dismissedReason, {
+            tenantId: ctx.tenantId,
+            table: 'app_runtime.safety_alerts',
+            recordId: row.id,
+            subjectId: row.student_id,
+            field: 'dismissed_reason',
+          })
+        : null;
+
+    if (!this.pool) {
+      const current = this.alerts.get(this.k(ctx.tenantId, row.id));
+      if (!current || !patch.allowedStatuses.includes(current.status)) return null;
+      current.status = patch.status;
+      if (patch.level) current.level = patch.level;
+      if (patch.ackedBy !== undefined) current.acked_by = patch.ackedBy;
+      if (patch.ackedAt !== undefined) current.acked_at = patch.ackedAt;
+      if (patch.upgradedAt !== undefined) current.upgraded_at = patch.upgradedAt;
+      if (dismissedEnc) {
+        current.dismissed_reason_ciphertext = dismissedEnc.ciphertext;
+        current.dismissed_reason_iv = dismissedEnc.iv;
+        current.dismissed_reason_tag = dismissedEnc.tag;
+      }
+      return { ...current };
+    }
+
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `UPDATE app_runtime.safety_alerts
+            SET status = $4,
+                level = COALESCE($5, level),
+                acked_by = COALESCE($6, acked_by),
+                acked_at = COALESCE($7::timestamptz, acked_at),
+                dismissed_reason_ciphertext = COALESCE($8, dismissed_reason_ciphertext),
+                dismissed_reason_iv = COALESCE($9, dismissed_reason_iv),
+                dismissed_reason_tag = COALESCE($10, dismissed_reason_tag),
+                upgraded_at = COALESCE($11::timestamptz, upgraded_at)
+          WHERE tenant_id = $1 AND id = $2 AND status = ANY($3::text[])
+          RETURNING *`,
+        [
+          ctx.tenantId,
+          row.id,
+          patch.allowedStatuses,
+          patch.status,
+          patch.level ?? null,
+          patch.ackedBy ?? null,
+          patch.ackedAt ?? null,
+          dismissedEnc?.ciphertext ?? null,
+          dismissedEnc?.iv ?? null,
+          dismissedEnc?.tag ?? null,
+          patch.upgradedAt ?? null,
+        ],
+      );
+      if (!r.rows[0]) return null;
+      const normalized = this.normalizeAlertRow(r.rows[0]);
+      this.alerts.set(this.k(ctx.tenantId, row.id), normalized);
+      return normalized;
+    });
+  }
+
+  /**
+   * P1-02：单条原子条件 SQL 升级超时未确认的 L3 紧急预警，严禁升级 L1/L2 或覆盖教师已确认状态。
+   */
+  async autoEscalateOverdueL3(ctx: TenantCtx, escalationAfterMs: number): Promise<AlertRow[]> {
+    if (!this.pool) {
+      const now = Date.now();
+      const matched: AlertRow[] = [];
+      for (const row of this.alerts.values()) {
+        if (
+          row.tenant_id === ctx.tenantId &&
+          row.level === 'L3' &&
+          row.status === 'open' &&
+          !row.upgraded_at &&
+          now - Date.parse(row.created_at) >= escalationAfterMs
+        ) {
+          row.status = 'escalated';
+          row.upgraded_at = new Date(now).toISOString();
+          matched.push({ ...row });
+        }
+      }
+      return matched;
+    }
+
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `UPDATE app_runtime.safety_alerts
+            SET status = 'escalated',
+                upgraded_at = now()
+          WHERE tenant_id = $1
+            AND level = 'L3'
+            AND status = 'open'
+            AND upgraded_at IS NULL
+            AND created_at <= now() - ($2 * interval '1 millisecond')
+          RETURNING *`,
+        [ctx.tenantId, escalationAfterMs],
+      );
+      return r.rows.map((row) => {
+        const normalized = this.normalizeAlertRow(row);
+        this.alerts.set(this.k(ctx.tenantId, normalized.id), normalized);
+        return normalized;
+      });
+    });
+  }
+
+  async listOverdueL3ForSupervision(ctx: TenantCtx, supervisionAfterMs: number): Promise<AlertRow[]> {
+    if (!this.pool) {
+      const now = Date.now();
+      return [...this.alerts.values()].filter(
+        (row) =>
+          row.tenant_id === ctx.tenantId &&
+          row.level === 'L3' &&
+          (row.status === 'open' || row.status === 'escalated') &&
+          now - Date.parse(row.created_at) >= supervisionAfterMs,
+      );
+    }
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `SELECT * FROM app_runtime.safety_alerts
+          WHERE tenant_id = $1
+            AND level = 'L3'
+            AND status IN ('open', 'escalated')
+            AND created_at <= now() - ($2 * interval '1 millisecond')`,
+        [ctx.tenantId, supervisionAfterMs],
+      );
+      return r.rows.map((row) => this.normalizeAlertRow(row));
+    });
+  }
+
+  async addSupervisionIdempotent(
+    ctx: TenantCtx,
+    alertId: string,
+    schoolName: string,
+    reason = '1 条需重点支持的提醒超过确认时限',
+  ): Promise<SupervisionRow | null> {
+    const today = new Date().toISOString().slice(0, 10);
+    if (!this.pool) {
+      if (this.supervision.some((x) => x.tenant_id === ctx.tenantId && x.alert_id === alertId)) return null;
+      const row: SupervisionRow = {
+        id: `sup-${randomUUID()}`,
+        tenant_id: ctx.tenantId,
+        alert_id: alertId,
+        school_name: schoolName,
+        kind: 'overdue_alert',
+        detail: reason,
+        reason,
+        since: today,
+        status: 'open',
+        created_at: new Date().toISOString(),
+      };
+      this.supervision.push(row);
+      return row;
+    }
+
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `INSERT INTO app_runtime.safety_supervisions
+           (id, tenant_id, alert_id, school_name, kind, detail, reason, since, status, created_at)
+         VALUES ($1, $2, $3, $4, 'overdue_alert', $5, $5, CURRENT_DATE, 'open', now())
+         ON CONFLICT (tenant_id, alert_id) DO NOTHING
+         RETURNING id, tenant_id, alert_id, school_name, kind, detail, reason, to_char(since, 'YYYY-MM-DD') AS since, status, created_at`,
+        [`sup-${randomUUID()}`, ctx.tenantId, alertId, schoolName, reason],
+      );
+      if (!r.rows[0]) return null;
+      return {
+        ...r.rows[0],
+        created_at: new Date(r.rows[0].created_at).toISOString(),
+      };
+    });
+  }
+
+  async listSupervisions(ctx: TenantCtx): Promise<SupervisionRow[]> {
+    await this.ensureRules(ctx);
+    if (!this.pool) return this.supervision.filter((x) => x.tenant_id === ctx.tenantId);
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `SELECT id, tenant_id, alert_id, school_name, kind, detail, reason,
+                to_char(since, 'YYYY-MM-DD') AS since, status, created_at
+           FROM app_runtime.safety_supervisions
+          WHERE tenant_id = $1
+          ORDER BY created_at ASC`,
+        [ctx.tenantId],
+      );
+      return r.rows.map((row) => ({
+        ...row,
+        created_at: new Date(row.created_at).toISOString(),
+      }));
+    });
+  }
+
+  async addDelivery(ctx: TenantCtx, input: Omit<DeliveryRow, 'id' | 'created_at' | 'tenant_id'>): Promise<DeliveryRow> {
+    const row: DeliveryRow = {
+      ...input,
+      id: `dl-${randomUUID()}`,
+      tenant_id: ctx.tenantId,
+      created_at: new Date().toISOString(),
+    };
+    this.deliveries.push(row);
+    if (this.pool) {
+      await withTenantConnection(this.pool, ctx, async (c) => {
+        await c.query(
+          `INSERT INTO app_runtime.safety_deliveries (id, tenant_id, alert_id, role, channel, status, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz)`,
+          [row.id, row.tenant_id, row.alert_id, row.role, row.channel, row.status, row.created_at],
+        );
+      });
+    }
+    return row;
+  }
+
+  async deliveriesFor(ctx: TenantCtx, alertId: string): Promise<DeliveryRow[]> {
+    if (!this.pool) return this.deliveries.filter((x) => x.tenant_id === ctx.tenantId && x.alert_id === alertId);
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query<DeliveryRow>(
+        `SELECT * FROM app_runtime.safety_deliveries WHERE tenant_id = $1 AND alert_id = $2 ORDER BY created_at`,
+        [ctx.tenantId, alertId],
+      );
+      return r.rows;
+    });
+  }
+
+  async addObservation(
+    ctx: TenantCtx,
+    input: Omit<ObservationRow, 'id' | 'tenant_id' | 'created_at' | 'note_ciphertext' | 'note_iv' | 'note_tag' | 'key_version'> & { note: string },
+  ): Promise<ObservationRow> {
+    const id = `ob-${randomUUID()}`;
+    const encrypted = this.crypto.encrypt('safety_alerts', input.note, {
+      tenantId: ctx.tenantId,
+      table: 'app_runtime.safety_observations',
+      recordId: id,
+      subjectId: input.student_id,
+      field: 'note',
+    });
+    const row: ObservationRow = {
+      id,
+      tenant_id: ctx.tenantId,
+      student_id: input.student_id,
+      scene: input.scene,
+      dimensions: input.dimensions,
+      note_ciphertext: encrypted.ciphertext,
+      note_iv: encrypted.iv,
+      note_tag: encrypted.tag,
+      key_version: encrypted.keyVersion,
+      next_step: input.next_step,
+      teacher_name: input.teacher_name,
+      created_at: new Date().toISOString(),
+    };
+    this.observations.set(this.k(ctx.tenantId, row.id), row);
+    if (this.pool) {
+      await withTenantConnection(this.pool, ctx, async (c) => {
+        await c.query(
+          `INSERT INTO app_runtime.safety_observations
+             (id, tenant_id, student_id, scene, dimensions, note_ciphertext, note_iv, note_tag, key_version, next_step, teacher_name, created_at)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12::timestamptz)`,
+          [
+            row.id,
+            row.tenant_id,
+            row.student_id,
+            row.scene,
+            JSON.stringify(row.dimensions),
+            row.note_ciphertext,
+            row.note_iv,
+            row.note_tag,
+            row.key_version,
+            row.next_step,
+            row.teacher_name,
+            row.created_at,
+          ],
+        );
+      });
+    }
+    return row;
+  }
+
+  async listObservations(ctx: TenantCtx, studentId?: string): Promise<ObservationRow[]> {
+    if (!this.pool) {
+      return [...this.observations.values()]
+        .filter((x) => x.tenant_id === ctx.tenantId && (!studentId || x.student_id === studentId))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    }
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const result = await c.query(
+        `SELECT * FROM app_runtime.safety_observations
+          WHERE tenant_id = $1 AND ($2::text IS NULL OR student_id = $2)
+          ORDER BY created_at DESC`,
+        [ctx.tenantId, studentId ?? null],
+      );
+      return (result.rows as any[]).map((row) => ({
+        ...row,
+        created_at: new Date(row.created_at).toISOString(),
+        dimensions: Array.isArray(row.dimensions) ? row.dimensions : JSON.parse(String(row.dimensions)),
+      }));
+    });
+  }
+
+  async listRules(ctx: TenantCtx): Promise<RuleRow[]> {
+    await this.ensureRules(ctx);
+    if (!this.pool) return [...this.rules.values()].filter((x) => x.tenant_id === ctx.tenantId);
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query<RuleRow>(`SELECT * FROM app_runtime.safety_rules WHERE tenant_id = $1 ORDER BY id`, [ctx.tenantId]);
+      return r.rows;
+    });
+  }
+
+  async findRule(ctx: TenantCtx, id: string): Promise<RuleRow | null> {
+    await this.ensureRules(ctx);
+    if (!this.pool) return this.rules.get(this.k(ctx.tenantId, id)) ?? null;
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query<RuleRow>(`SELECT * FROM app_runtime.safety_rules WHERE tenant_id = $1 AND id = $2`, [ctx.tenantId, id]);
+      return r.rows[0] ?? null;
+    });
+  }
+
+  async updateRule(ctx: TenantCtx, id: string, enabled: boolean): Promise<RuleRow | null> {
+    await this.ensureRules(ctx);
+    if (this.pool) {
+      return withTenantConnection(this.pool, ctx, async (c) => {
+        const r = await c.query<RuleRow>(
+          `UPDATE app_runtime.safety_rules SET enabled = $3 WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+          [ctx.tenantId, id, enabled],
+        );
+        const row = r.rows[0] ?? null;
+        if (row) this.rules.set(this.k(ctx.tenantId, id), row);
+        return row;
+      });
+    }
+    const row = this.rules.get(this.k(ctx.tenantId, id)) ?? null;
+    if (row) row.enabled = enabled;
+    return row ? { ...row } : null;
+  }
+
+  async incrementRuleHit(ctx: TenantCtx, ruleId: string): Promise<void> {
+    await this.ensureRules(ctx);
+    const mem = this.rules.get(this.k(ctx.tenantId, ruleId));
+    if (mem) mem.hits_30d += 1;
+    if (this.pool) {
+      await withTenantConnection(this.pool, ctx, async (c) => {
+        await c.query(`UPDATE app_runtime.safety_rules SET hits_30d = hits_30d + 1 WHERE tenant_id = $1 AND id = $2`, [ctx.tenantId, ruleId]);
+      });
+    }
+  }
+
+  async incrementRuleDismissed(ctx: TenantCtx, ruleId: string): Promise<void> {
+    await this.ensureRules(ctx);
+    const mem = this.rules.get(this.k(ctx.tenantId, ruleId));
+    if (mem) mem.dismissed_30d += 1;
+    if (this.pool) {
+      await withTenantConnection(this.pool, ctx, async (c) => {
+        await c.query(`UPDATE app_runtime.safety_rules SET dismissed_30d = dismissed_30d + 1 WHERE tenant_id = $1 AND id = $2`, [ctx.tenantId, ruleId]);
+      });
+    }
+  }
+
+  async hasRecentRuleAlert(ctx: TenantCtx, studentId: string, source: SignalSource, withinMs: number): Promise<boolean> {
+    if (!this.pool) {
+      const cutoff = Date.now() - withinMs;
+      return [...this.alerts.values()].some(
+        (a) => a.tenant_id === ctx.tenantId && a.student_id === studentId && a.source === source && Date.parse(a.created_at) >= cutoff,
+      );
+    }
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `SELECT 1 FROM app_runtime.safety_alerts
+          WHERE tenant_id = $1 AND student_id = $2 AND source = $3
+            AND created_at >= now() - ($4 * interval '1 millisecond')
+          LIMIT 1`,
+        [ctx.tenantId, studentId, source, withinMs],
+      );
+      return (r.rowCount ?? 0) > 0;
+    });
+  }
+
+  async hasActiveL3Alert(ctx: TenantCtx, studentId: string): Promise<boolean> {
+    if (!this.pool) {
+      return [...this.alerts.values()].some(
+        (a) => a.tenant_id === ctx.tenantId && a.student_id === studentId && a.level === 'L3' && a.status !== 'dismissed',
+      );
+    }
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `SELECT 1 FROM app_runtime.safety_alerts
+          WHERE tenant_id = $1 AND student_id = $2 AND level = 'L3' AND status <> 'dismissed'
+          LIMIT 1`,
+        [ctx.tenantId, studentId],
+      );
+      return (r.rowCount ?? 0) > 0;
+    });
+  }
+
+  async activeTenants(): Promise<string[]> {
+    const out = new Set<string>(this.tenantSet);
+    if (this.pool) {
+      const r = await this.pool.query<{ tenant_code: string }>(`SELECT tenant_code FROM app_runtime.tenant_registry`);
+      for (const row of r.rows) out.add(row.tenant_code);
+    }
+    return [...out];
+  }
 }
