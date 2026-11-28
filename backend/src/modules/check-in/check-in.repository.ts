@@ -82,13 +82,22 @@ export class CheckInRepository {
             note_ciphertext, note_iv, note_tag, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz)
          ON CONFLICT (tenant_id, student_id, client_id)
-         DO UPDATE SET id = app_runtime.check_ins.id
+         DO NOTHING
          RETURNING id, tenant_id, student_id, account, client_id, client_ts, mood,
                    note_ciphertext, note_iv, note_tag, created_at`,
         [row.id, row.tenant_id, row.account, row.student_id, row.client_id, row.client_ts,
           row.mood, row.note_ciphertext, row.note_iv, row.note_tag, row.created_at],
       );
-      return result.rows[0];
+      if (result.rows[0]) return result.rows[0];
+      const existing = await client.query<StoredCheckIn>(
+        `SELECT id, tenant_id, student_id, account, client_id, client_ts, mood,
+                note_ciphertext, note_iv, note_tag, created_at
+           FROM app_runtime.check_ins
+          WHERE tenant_id = $1 AND student_id = $2 AND client_id = $3
+          LIMIT 1`,
+        [ctx.tenantId, input.studentId, input.clientId],
+      );
+      return existing.rows[0];
     });
   }
 

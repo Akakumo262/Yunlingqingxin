@@ -46,7 +46,7 @@ export class SafetyAlertsRepository {
   }
   async listAlerts(ctx: TenantCtx, studentIds?: string[], status?: string) { if (!this.pool) return [...this.alerts.values()].filter(x => x.tenant_id === ctx.tenantId && (!studentIds || studentIds.includes(x.student_id)) && (!status || x.status === status)).sort((a,b) => b.created_at.localeCompare(a.created_at)); return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_alerts WHERE tenant_id=$1 AND ($2::text[] IS NULL OR student_id=ANY($2)) AND ($3::text IS NULL OR status=$3) ORDER BY created_at DESC',[ctx.tenantId,studentIds?.length ? studentIds : null,status ?? null])) as { rows: AlertRow[] }).rows) ?? []; }
   async findAlert(ctx: TenantCtx, id: string) { if (!this.pool) return this.alerts.get(this.k(ctx.tenantId,id)) ?? null; return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_alerts WHERE tenant_id=$1 AND id=$2',[ctx.tenantId,id])) as { rows: AlertRow[] }).rows[0] ?? null) ?? null; }
-  async updateAlert(ctx: TenantCtx, row: AlertRow) { this.alerts.set(this.k(ctx.tenantId,row.id),row); await this.pg(ctx,c=>c.query(`UPDATE app_runtime.safety_alerts SET status=$3,acked_by=$4,acked_at=$5,dismissed_reason=$6,upgraded_at=$7 WHERE tenant_id=$1 AND id=$2`,[ctx.tenantId,row.id,row.status,row.acked_by ?? null,row.acked_at ?? null,row.dismissed_reason ?? null,row.upgraded_at ?? null]).then(()=>undefined)); return row; }
+  async updateAlert(ctx: TenantCtx, row: AlertRow) { this.alerts.set(this.k(ctx.tenantId,row.id),row); await this.pg(ctx,c=>c.query(`UPDATE app_runtime.safety_alerts SET level=$3,status=$4,acked_by=$5,acked_at=$6,dismissed_reason=$7,upgraded_at=$8 WHERE tenant_id=$1 AND id=$2`,[ctx.tenantId,row.id,row.level,row.status,row.acked_by ?? null,row.acked_at ?? null,row.dismissed_reason ?? null,row.upgraded_at ?? null]).then(()=>undefined)); return row; }
   async addDelivery(ctx: TenantCtx, input: Omit<DeliveryRow,'id'|'created_at'|'tenant_id'>) { const row: DeliveryRow={...input,id:`dl-${randomUUID()}`,tenant_id:ctx.tenantId,created_at:new Date().toISOString()}; this.deliveries.push(row); await this.pg(ctx,c=>c.query(`INSERT INTO app_runtime.safety_deliveries(id,tenant_id,alert_id,role,channel,status,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,[row.id,row.tenant_id,row.alert_id,row.role,row.channel,row.status,row.created_at]).then(()=>undefined)); return row; }
   async deliveriesFor(ctx: TenantCtx, alertId: string) {
     if (!this.pool) return this.deliveries.filter(x=>x.tenant_id===ctx.tenantId&&x.alert_id===alertId);
@@ -65,7 +65,20 @@ export class SafetyAlertsRepository {
     if (!this.pool) return [...this.rules.values()].filter(x=>x.tenant_id===ctx.tenantId);
     return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_rules WHERE tenant_id=$1 ORDER BY id',[ctx.tenantId])) as { rows: RuleRow[] }).rows) ?? [];
   }
-  async updateRule(ctx: TenantCtx,id:string,enabled:boolean) { const row=this.rules.get(this.k(ctx.tenantId,id)) ?? null; if(row) { row.enabled=enabled; await this.pg(ctx,c=>c.query(`UPDATE app_runtime.safety_rules SET enabled=$3 WHERE tenant_id=$1 AND id=$2`,[ctx.tenantId,id,enabled]).then(()=>undefined)); } return row; }
+  async updateRule(ctx: TenantCtx,id:string,enabled:boolean) {
+    if (this.pool) {
+      const row = await this.pg(ctx, async c => ((await c.query('UPDATE app_runtime.safety_rules SET enabled=$3 WHERE tenant_id=$1 AND id=$2 RETURNING *',[ctx.tenantId,id,enabled])) as { rows: RuleRow[] }).rows[0] ?? null);
+      if (row) this.rules.set(this.k(ctx.tenantId,id), row);
+      return row;
+    }
+    const row=this.rules.get(this.k(ctx.tenantId,id)) ?? null;
+    if(row) row.enabled=enabled;
+    return row;
+  }
   async addSupervision(ctx: TenantCtx, alertId: string, reason: string) { const row={id:`sup-${randomUUID()}`,tenant_id:ctx.tenantId,alert_id:alertId,reason,created_at:new Date().toISOString()}; this.supervision.push(row); await this.pg(ctx,c=>c.query(`INSERT INTO app_runtime.safety_supervisions(id,tenant_id,alert_id,reason,created_at) VALUES($1,$2,$3,$4,$5)`,[row.id,row.tenant_id,row.alert_id,row.reason,row.created_at]).then(()=>undefined)); return row; }
-  supervisionRows(ctx: TenantCtx) { return this.supervision.filter(x=>x.tenant_id===ctx.tenantId); }
+  async listSupervisions(ctx: TenantCtx) {
+    if (!this.pool) return this.supervision.filter(x=>x.tenant_id===ctx.tenantId);
+    return this.pg(ctx, async c => ((await c.query('SELECT * FROM app_runtime.safety_supervisions WHERE tenant_id=$1 ORDER BY created_at',[ctx.tenantId])) as { rows: SupervisionRow[] }).rows) ?? [];
+  }
+  knownTenants() { return [...new Set(['tenant-demo', ...[...this.alerts.values()].map(x => x.tenant_id)])]; }
 }

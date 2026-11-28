@@ -9,8 +9,8 @@ if (!url) {
   process.exit(1);
 }
 
-const files = ['0002_runtime_events.sql', '0003_runtime_event_purpose.sql', '0004_refresh_tokens.sql', '0005_check_ins.sql', '0006_content_discovery.sql', '0007_check_in_independent.sql'];
-const sql = files.map((file) => fs.readFileSync(path.join(__dirname, '..', 'migrations', file), 'utf8')).join('\n');
+const files = ['0002_runtime_events.sql', '0003_runtime_event_purpose.sql', '0004_refresh_tokens.sql', '0005_check_ins.sql', '0006_content_discovery.sql', '0007_check_in_independent.sql', '0008_identity_daily_independent.sql', '0009_assessment_independent.sql', '0010_safety_alerts_independent.sql'];
+const sql = files.map((file) => fs.readFileSync(path.join(__dirname, '..', 'migrations', file), 'utf8').replace(/^\uFEFF/, '')).join('\n');
 const pool = new Pool({ connectionString: url });
 
 (async () => {

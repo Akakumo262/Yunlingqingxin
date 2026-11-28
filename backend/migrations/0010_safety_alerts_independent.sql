@@ -29,16 +29,17 @@ CREATE TABLE IF NOT EXISTS app_runtime.safety_rules (
   level TEXT NOT NULL CHECK (level IN ('L0','L1','L2','L3')), enabled BOOLEAN NOT NULL DEFAULT true,
   hits_30d INTEGER NOT NULL DEFAULT 0, dismissed_30d INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tenant_id,id)
 );
+SELECT set_config('app.tenant_id', 'tenant-demo', false);
 INSERT INTO app_runtime.safety_rules (tenant_id,id,name,description,source,level,enabled)
 VALUES
-  ('tenant-demo','rr1','学生主动求助','学生主动发起求助','one_click_help','L3',true),
-  ('tenant-demo','rr2','助手安全表达','助手安全表达触发提醒','ai_guardrail','L3',true),
-  ('tenant-demo','rr3','连续多次心情偏低','连续多次心情偏低','check_in_rule','L1',true),
-  ('tenant-demo','rr4','测评结果偏低','状态问卷结果偏低','assessment_rule','L1',true),
-  ('tenant-demo','rr5','班主任请求心理老师接手','班主任请求心理老师接手','teacher_observation','L1',true),
-  ('tenant-demo','rr6','教师主动上报','教师主动上报','teacher_observation','L1',true),
-  ('tenant-demo','rr7','长时间没有记录','长时间没有记录','check_in_rule','L0',false)
-ON CONFLICT (tenant_id,id) DO NOTHING;
+  ('tenant-demo','rr1','学生主动求助','学生主动发起求助，及时联系并完成确认','one_click_help','L3',true),
+  ('tenant-demo','rr2','助手安全表达','助手识别到需要人工关注的安全表达','ai_guardrail','L3',true),
+  ('tenant-demo','rr3','连续多次心情偏低','连续多次心情偏低，需要老师持续了解','check_in_rule','L1',true),
+  ('tenant-demo','rr4','测评结果偏低','状态问卷结果偏低，需要老师及时关注','assessment_rule','L1',true),
+  ('tenant-demo','rr5','班主任请求心理老师接手','班主任请求心理老师接手支持','teacher_observation','L1',true),
+  ('tenant-demo','rr6','教师主动上报','教师主动上报学生近期状态变化','teacher_observation','L1',true),
+  ('tenant-demo','rr7','长时间没有记录','长时间没有记录，用于提示老师主动关心','check_in_rule','L0',false)
+ON CONFLICT (tenant_id,id) DO UPDATE SET description = EXCLUDED.description;
 DO $$ DECLARE t TEXT; BEGIN
   FOREACH t IN ARRAY ARRAY['safety_signals','safety_alerts','safety_deliveries','safety_supervisions','safety_observations','safety_rules'] LOOP
     EXECUTE format('ALTER TABLE app_runtime.%I ENABLE ROW LEVEL SECURITY', t);
