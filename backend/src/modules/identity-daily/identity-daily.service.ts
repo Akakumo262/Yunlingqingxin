@@ -423,6 +423,8 @@ export class IdentityDailyRepository {
 export interface IdentityDailyDeps {
   checkInService?: CheckInService;
   hasActiveL3Alert?: (ctx: TenantCtx, studentId: string) => Promise<boolean>;
+  recommendContentsForHome?: (ctx: TenantCtx, user: DirectoryUserRow) => Promise<ContentCard[]>;
+  listParentCourses?: (ctx: TenantCtx, user: DirectoryUserRow) => Promise<ContentCard[]>;
 }
 
 export class IdentityDailyService {
@@ -697,7 +699,9 @@ export class IdentityDailyService {
         ];
         const taskDone = await this.repo.isGuardianTaskDone(ctx, u.id, weekKey);
         const unread = await this.repo.notifications.unreadCount(ctx, u.id);
-        const courses = fixtures.CONTENTS.filter((x: any) => x.status === 'published' && x.channel === 'parent').map((x: any) => toContentCard(x));
+        const courses = this.deps.listParentCourses
+          ? await this.deps.listParentCourses(ctx, u)
+          : fixtures.CONTENTS.filter((x: any) => x.status === 'published' && x.channel === 'parent').map((x: any) => toContentCard(x));
 
         const summary: GuardianSummary = {
           child,
@@ -820,13 +824,17 @@ export class IdentityDailyService {
           : dates.map((date) => ({ date, mood: null }));
         const unread = await this.repo.notifications.unreadCount(ctx, u.id);
 
-        const recommended: ContentCard[] = [];
-        for (const item of fixtures.CONTENTS) {
-          if (item.status !== 'published' || item.channel === 'parent' || item.channel === 'teacher') continue;
-          if (!recommended.some((x) => x.channel === item.channel)) {
-            recommended.push(toContentCard(item));
+        let recommended: ContentCard[] = [];
+        if (this.deps.recommendContentsForHome) {
+          recommended = await this.deps.recommendContentsForHome(ctx, u);
+        } else {
+          for (const item of fixtures.CONTENTS) {
+            if (item.status !== 'published' || item.channel === 'parent' || item.channel === 'teacher') continue;
+            if (!recommended.some((x) => x.channel === item.channel)) {
+              recommended.push(toContentCard(item));
+            }
+            if (recommended.length >= 4) break;
           }
-          if (recommended.length >= 4) break;
         }
         const dayIdx = Math.floor(Date.now() / DAY) % fixtures.MICRO_ACTIONS.length;
         const actionSeed = fixtures.MICRO_ACTIONS[dayIdx];

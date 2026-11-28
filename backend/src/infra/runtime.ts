@@ -9,6 +9,7 @@ import {
   HeaderNames,
   matchRoute,
   Routes,
+  type ActivityCard,
   type FiveEdu,
   type Notice,
   type PurposeCode,
@@ -36,6 +37,8 @@ import { SafetyAlertsRepository } from '../modules/safety-alerts/safety-alerts.r
 import { SafetyAlertsService } from '../modules/safety-alerts/safety-alerts.service';
 import { CasesReferralsRepository } from '../modules/cases-referrals/cases-referrals.repository';
 import { CasesReferralsService } from '../modules/cases-referrals/cases-referrals.service';
+import { ContentCareerRepository } from '../modules/content-career/content-career.repository';
+import { ContentCareerService } from '../modules/content-career/content-career.service';
 
 type JsonRecord = Record<string, unknown>;
 export type RuntimeRequest = {
@@ -107,13 +110,21 @@ const CASES_REFERRALS_ROUTES = new Set<RouteName>([
   'referralAccept',
   'referralFeedback',
 ]);
-const CONTENT_ROUTES = new Set<RouteName>([
+const CONTENT_CAREER_ROUTES = new Set<RouteName>([
   'contentFeed',
   'contentGet',
   'contentCreate',
   'contentReviewQueue',
-  'contentAdminList',
+  'contentReview',
+  'careerCards',
   'searchAll',
+  'contentFavorite',
+  'favoriteList',
+  'contentComplete',
+  'contentFeedback',
+  'collectionList',
+  'collectionGet',
+  'contentAdminList',
 ]);
 const SENSITIVE_READS = new Set<RouteName>([
   'alertList',
@@ -149,6 +160,7 @@ export class RuntimeService implements OnModuleDestroy {
   public readonly assessmentService: AssessmentService;
   public readonly safetyAlertsService: SafetyAlertsService;
   public readonly casesReferralsService: CasesReferralsService;
+  public readonly contentCareerService: ContentCareerService;
 
   private readonly seenMockNoticeIds = new Set<string>();
   private readonly breakGlassGrants = new Map<
@@ -183,6 +195,19 @@ export class RuntimeService implements OnModuleDestroy {
     );
     const safetyRepo = new SafetyAlertsRepository(this.pool, this.crypto);
     const casesRepo = new CasesReferralsRepository(this.pool, this.crypto);
+    const contentCareerRepo = new ContentCareerRepository(this.pool);
+
+    this.contentCareerService = new ContentCareerService(contentCareerRepo, this.audit, {
+      directory: this.directory,
+      passportStamp: this.passportStamp,
+      searchActivities: (actor, q) => {
+        if (actor.tenant_id !== fixtures.TENANT_ID) return [];
+        const r = this.mock.call('searchAll', { token: `mock.${actor.account}`, query: { q } });
+        return Array.isArray((r.body as JsonRecord)?.activities)
+          ? ((r.body as JsonRecord).activities as ActivityCard[])
+          : [];
+      },
+    });
 
     this.safetyAlertsService = new SafetyAlertsService(
       safetyRepo,
@@ -210,6 +235,8 @@ export class RuntimeService implements OnModuleDestroy {
     this.identityDailyService = new IdentityDailyService(identityRepo, this.audit, {
       checkInService: this.checkInService,
       hasActiveL3Alert: (ctx, sid) => safetyRepo.hasActiveL3Alert(ctx, sid),
+      recommendContentsForHome: (ctx, user) => this.contentCareerService.recommendForHome(ctx, user),
+      listParentCourses: (ctx, user) => this.contentCareerService.listParentCourses(ctx, user),
     });
 
     this.assessmentService = new AssessmentService(
@@ -524,14 +551,22 @@ export class RuntimeService implements OnModuleDestroy {
         if (legacy.status < 300 && legacy.body && typeof legacy.body === 'object') {
           const lb = legacy.body as JsonRecord;
           const own = response.body as JsonRecord;
-          const decoratedRecommended = await this.decorateContentCards(Array.isArray(own.recommended) ? (own.recommended as JsonRecord[]) : []);
+          const rawPushes = Array.isArray(lb.from_teacher) ? (lb.from_teacher as JsonRecord[]) : [];
+          const hydratedFromTeacher: JsonRecord[] = [];
+          if (dbUser) {
+            for (const p of rawPushes) {
+              const cid = String((p.content as JsonRecord | undefined)?.id ?? '');
+              if (!cid) continue;
+              const pgCard = await this.contentCareerService.getPublishedCardForActor(ctx, dbUser, cid);
+              if (pgCard) hydratedFromTeacher.push({ ...p, content: pgCard });
+            }
+          }
           response.body = {
             ...own,
-            recommended: decoratedRecommended,
             micro_action: lb.micro_action ?? own.micro_action,
             plan: lb.plan ?? null,
             activities: lb.activities ?? [],
-            from_teacher: lb.from_teacher ?? [],
+            from_teacher: dbUser ? hydratedFromTeacher : rawPushes,
           };
         }
       }
@@ -557,7 +592,28 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 8. 其余待迁移模块（阶段六–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案数据
+    // 7.6 阶段六：独立内容与生涯仓储（14 路由，停止向 app_runtime.events 冗余双写）
+    if (CONTENT_CAREER_ROUTES.has(name)) {
+      const response = await this.contentCareerService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
+        account,
+        tenantId,
+      );
+      return {
+        status: response.status,
+        body: response.body,
+        contentType: response.status >= 400 ? 'application/problem+json' : undefined,
+      };
+    }
+
+    // 8. 其余待迁移模块（阶段七–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案/内容数据
+    if (name === 'classPush' && dbUser) {
+      const targetContentId = String((req.body as JsonRecord)?.content_id ?? '').trim();
+      if (targetContentId && !(await this.contentCareerService.existsPublishedContent(ctx, targetContentId))) {
+        throw new Problem(404, 'NOT_FOUND', '内容不存在');
+      }
+    }
     let breakGlassTarget: { id: string; case_no: string } | null = null;
     if (name === 'breakGlass' && dbUser) {
       const meta = await this.casesReferralsService.findCaseMetaForBridge(ctx, dbUser, params.id, sentPurpose, requestId);
@@ -638,6 +694,12 @@ export class RuntimeService implements OnModuleDestroy {
     }
     if (name === 'planStepDone' && dbUser?.student_id) {
       const planBody = response.body as JsonRecord;
+      const stepDay = Number(params.day);
+      const steps = Array.isArray(planBody?.steps) ? (planBody.steps as JsonRecord[]) : [];
+      const matchedStep = steps.find((s) => Number(s.day) === stepDay);
+      if (matchedStep?.content_id) {
+        await this.contentCareerService.markCompletedInternal(ctx, dbUser.id, String(matchedStep.content_id));
+      }
       const doneDays = Array.isArray(planBody?.done_days) ? planBody.done_days : [];
       if (doneDays.length > 0 && doneDays.length === Number(planBody?.days)) {
         const edu: FiveEdu = planBody.channel === 'five_edu' ? 'physical' : 'intellectual';
@@ -675,10 +737,6 @@ export class RuntimeService implements OnModuleDestroy {
 
     if (route.method !== 'GET') {
       await this.syncMockNotices(tenantId);
-    }
-
-    if (CONTENT_ROUTES.has(name)) {
-      response.body = await this.decorateContentResponse(name, response.body);
     }
 
     // 统一持久化审计（写操作 + SENSITIVE_READS）
@@ -758,6 +816,7 @@ export class RuntimeService implements OnModuleDestroy {
         ASSESSMENT_ROUTES.has(row.route_name) ||
         SAFETY_ROUTES.has(row.route_name) ||
         CASES_REFERRALS_ROUTES.has(row.route_name) ||
+        CONTENT_CAREER_ROUTES.has(row.route_name) ||
         row.route_name === 'checkInCreate'
       ) {
         continue;
@@ -919,51 +978,6 @@ export class RuntimeService implements OnModuleDestroy {
       refresh_token: refreshToken,
       expires_in: config.accessTtlSec,
     };
-  }
-
-  private async decorateContentCards(cards: JsonRecord[]): Promise<JsonRecord[]> {
-    if (!this.pool || !cards.length) return cards;
-    const ids = [...new Set(cards.map((card) => String(card.id ?? '')).filter(Boolean))];
-    if (!ids.length) return cards;
-    const result = await this.pool.query(
-      `SELECT content_id, external_url, source_verified, discover_kind, audience_stages, deadline, location
-         FROM cnt.content_discovery
-        WHERE content_id = ANY($1::text[])`,
-      [ids],
-    );
-    const metadata = new Map(result.rows.map((row) => [String(row.content_id), row]));
-    for (const card of cards) {
-      const row = metadata.get(String(card.id));
-      if (!row) continue;
-      card.source_verified = row.source_verified;
-      card.discover_kind = row.discover_kind;
-      card.audience_stages = row.audience_stages ?? [];
-      if (row.source_verified) card.external_url = row.external_url;
-      if (row.deadline) card.deadline = new Date(row.deadline).toISOString();
-      if (row.location) card.location = row.location;
-    }
-    return cards;
-  }
-
-  private async decorateContentResponse(name: RouteName, body: unknown) {
-    if (!this.pool || !body || typeof body !== 'object') return body;
-    const root = body as JsonRecord;
-    const cards: JsonRecord[] = [];
-    if (name === 'contentGet' || name === 'contentCreate') cards.push(root);
-    if (name === 'contentFeed' || name === 'contentAdminList' || name === 'searchAll') {
-      const items = Array.isArray(root.items) ? root.items : Array.isArray(root.contents) ? root.contents : [];
-      for (const item of items) if (item && typeof item === 'object') cards.push(item as JsonRecord);
-    }
-    if (name === 'contentReviewQueue') {
-      const items = Array.isArray(root.items) ? root.items : [];
-      for (const item of items) {
-        if (item && typeof item === 'object' && (item as JsonRecord).content && typeof (item as JsonRecord).content === 'object') {
-          cards.push((item as JsonRecord).content as JsonRecord);
-        }
-      }
-    }
-    await this.decorateContentCards(cards);
-    return body;
   }
 
   private replaceIds<T>(value: T, idMap: Map<string, string>): T {

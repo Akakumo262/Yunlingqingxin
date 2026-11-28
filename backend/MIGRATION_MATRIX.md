@@ -41,12 +41,12 @@
 | 35 | CoreRoutes | referralList | GET | `/referrals` | independent_pg_repo | M5-cases-referrals 独立仓储 |
 | 36 | CoreRoutes | referralAccept | POST | `/referrals/:id/accept` | independent_pg_repo | M5-cases-referrals 独立仓储 |
 | 37 | CoreRoutes | referralFeedback | POST | `/referrals/:id/feedback` | independent_pg_repo | M5-cases-referrals 独立仓储 |
-| 38 | CoreRoutes | contentFeed | GET | `/contents` | mock_fallback | M2+ 分模块迁移 |
-| 39 | CoreRoutes | contentGet | GET | `/contents/:id` | mock_fallback | M2+ 分模块迁移 |
-| 40 | CoreRoutes | contentCreate | POST | `/contents` | mock_fallback | M2+ 分模块迁移 |
-| 41 | CoreRoutes | contentReviewQueue | GET | `/content-reviews` | mock_fallback | M2+ 分模块迁移 |
-| 42 | CoreRoutes | contentReview | POST | `/contents/:id/review` | mock_fallback | M2+ 分模块迁移 |
-| 43 | CoreRoutes | careerCards | GET | `/career-cards` | mock_fallback | M2+ 分模块迁移 |
+| 38 | CoreRoutes | contentFeed | GET | `/contents` | independent_pg_repo | M6-content-career 独立仓储 |
+| 39 | CoreRoutes | contentGet | GET | `/contents/:id` | independent_pg_repo | M6-content-career 独立仓储 |
+| 40 | CoreRoutes | contentCreate | POST | `/contents` | independent_pg_repo | M6-content-career 独立仓储 |
+| 41 | CoreRoutes | contentReviewQueue | GET | `/content-reviews` | independent_pg_repo | M6-content-career 独立仓储 |
+| 42 | CoreRoutes | contentReview | POST | `/contents/:id/review` | independent_pg_repo | M6-content-career 独立仓储 |
+| 43 | CoreRoutes | careerCards | GET | `/career-cards` | independent_pg_repo | M6-content-career 独立仓储 |
 | 44 | CoreRoutes | aiChat | POST | `/ai/chat` | mock_fallback | M2+ 分模块迁移 |
 | 45 | CoreRoutes | circleList | GET | `/circles` | mock_fallback | M2+ 分模块迁移 |
 | 46 | CoreRoutes | postList | GET | `/circles/:id/posts` | mock_fallback | M2+ 分模块迁移 |
@@ -63,14 +63,14 @@
 | 57 | CoreRoutes | supervisionList | GET | `/supervisions` | independent_pg_repo | M4-safety-alerts 独立仓储 |
 | 58 | CoreRoutes | tenantList | GET | `/tenants` | mock_fallback | M2+ 分模块迁移 |
 | 59 | CoreRoutes | auditEvents | GET | `/audit/events` | independent_pg_repo | M5前置底座-串行哈希链审计 |
-| 60 | MoreRoutes | searchAll | GET | `/search` | mock_fallback | M2+ 分模块迁移 |
-| 61 | MoreRoutes | contentFavorite | POST | `/contents/:id/favorite` | mock_fallback | M2+ 分模块迁移 |
-| 62 | MoreRoutes | favoriteList | GET | `/me/favorites` | mock_fallback | M2+ 分模块迁移 |
-| 63 | MoreRoutes | contentComplete | POST | `/contents/:id/complete` | mock_fallback | M2+ 分模块迁移 |
-| 64 | MoreRoutes | contentFeedback | POST | `/contents/:id/feedback` | mock_fallback | M2+ 分模块迁移 |
-| 65 | MoreRoutes | collectionList | GET | `/collections` | mock_fallback | M2+ 分模块迁移 |
-| 66 | MoreRoutes | collectionGet | GET | `/collections/:id` | mock_fallback | M2+ 分模块迁移 |
-| 67 | MoreRoutes | contentAdminList | GET | `/admin/contents` | mock_fallback | M2+ 分模块迁移 |
+| 60 | MoreRoutes | searchAll | GET | `/search` | independent_pg_repo | M6-content-career 独立仓储 |
+| 61 | MoreRoutes | contentFavorite | POST | `/contents/:id/favorite` | independent_pg_repo | M6-content-career 独立仓储 |
+| 62 | MoreRoutes | favoriteList | GET | `/me/favorites` | independent_pg_repo | M6-content-career 独立仓储 |
+| 63 | MoreRoutes | contentComplete | POST | `/contents/:id/complete` | independent_pg_repo | M6-content-career 独立仓储 |
+| 64 | MoreRoutes | contentFeedback | POST | `/contents/:id/feedback` | independent_pg_repo | M6-content-career 独立仓储 |
+| 65 | MoreRoutes | collectionList | GET | `/collections` | independent_pg_repo | M6-content-career 独立仓储 |
+| 66 | MoreRoutes | collectionGet | GET | `/collections/:id` | independent_pg_repo | M6-content-career 独立仓储 |
+| 67 | MoreRoutes | contentAdminList | GET | `/admin/contents` | independent_pg_repo | M6-content-career 独立仓储 |
 | 68 | MoreRoutes | planList | GET | `/plans` | mock_fallback | M2+ 分模块迁移 |
 | 69 | MoreRoutes | planJoin | POST | `/plans/:id/join` | mock_fallback | M2+ 分模块迁移 |
 | 70 | MoreRoutes | planQuit | DELETE | `/plans/:id/join` | mock_fallback | M2+ 分模块迁移 |
@@ -125,6 +125,6 @@
 
 ## 汇总
 
-- independent_pg_repo: 51
+- independent_pg_repo: 65
 - partial_pg: 0
-- mock_fallback: 67
+- mock_fallback: 53
