@@ -409,7 +409,7 @@ export class SafetyAlertsRepository {
 
     if (!this.pool) {
       const current = this.alerts.get(this.k(ctx.tenantId, row.id));
-      if (!current || !patch.allowedStatuses.includes(current.status)) return null;
+      if (!current || current.student_id !== row.student_id || !patch.allowedStatuses.includes(current.status)) return null;
       current.status = patch.status;
       if (patch.level) current.level = patch.level;
       if (patch.ackedBy !== undefined) current.acked_by = patch.ackedBy;
@@ -427,20 +427,21 @@ export class SafetyAlertsRepository {
     return withTenantConnection(this.pool, ctx, async (c) => {
       const r = await c.query(
         `UPDATE app_runtime.safety_alerts
-            SET status = $4,
-                level = COALESCE($5, level),
-                acked_by = COALESCE($6, acked_by),
-                acked_at = COALESCE($7::timestamptz, acked_at),
-                dismissed_reason_ciphertext = COALESCE($8, dismissed_reason_ciphertext),
-                dismissed_reason_iv = COALESCE($9, dismissed_reason_iv),
-                dismissed_reason_tag = COALESCE($10, dismissed_reason_tag),
-                upgraded_at = COALESCE($11::timestamptz, upgraded_at),
-                case_id = COALESCE($12, case_id)
-          WHERE tenant_id = $1 AND id = $2 AND status = ANY($3::text[])
+            SET status = $5,
+                level = COALESCE($6, level),
+                acked_by = COALESCE($7, acked_by),
+                acked_at = COALESCE($8::timestamptz, acked_at),
+                dismissed_reason_ciphertext = COALESCE($9, dismissed_reason_ciphertext),
+                dismissed_reason_iv = COALESCE($10, dismissed_reason_iv),
+                dismissed_reason_tag = COALESCE($11, dismissed_reason_tag),
+                upgraded_at = COALESCE($12::timestamptz, upgraded_at),
+                case_id = COALESCE($13, case_id)
+          WHERE tenant_id = $1 AND id = $2 AND student_id = $3 AND status = ANY($4::text[])
           RETURNING *`,
         [
           ctx.tenantId,
           row.id,
+          row.student_id,
           patch.allowedStatuses,
           patch.status,
           patch.level ?? null,
@@ -456,6 +457,50 @@ export class SafetyAlertsRepository {
       if (!r.rows[0]) return null;
       const normalized = this.normalizeAlertRow(r.rows[0]);
       this.alerts.set(this.k(ctx.tenantId, row.id), normalized);
+      return normalized;
+    });
+  }
+
+  /**
+   * 仅供个案立案原子核销关联预警（Blocker-02）：
+   * 强制在 SQL WHERE 锁定 (tenant_id, id, student_id, status IN ('open', 'acked', 'escalated'))，杜绝跨生/跨校静默改写。
+   */
+  async convertAlertForCase(
+    ctx: TenantCtx,
+    alertId: string,
+    studentId: string,
+    caseId: string,
+  ): Promise<AlertRow | null> {
+    if (!this.pool) {
+      const current = this.alerts.get(this.k(ctx.tenantId, alertId));
+      if (
+        !current ||
+        current.tenant_id !== ctx.tenantId ||
+        current.student_id !== studentId ||
+        !['open', 'acked', 'escalated'].includes(current.status)
+      ) {
+        return null;
+      }
+      current.status = 'converted';
+      current.case_id = caseId;
+      return { ...current };
+    }
+
+    return withTenantConnection(this.pool, ctx, async (c) => {
+      const r = await c.query(
+        `UPDATE app_runtime.safety_alerts
+            SET status = 'converted',
+                case_id = $4
+          WHERE tenant_id = $1
+            AND id = $2
+            AND student_id = $3
+            AND status IN ('open', 'acked', 'escalated')
+          RETURNING *`,
+        [ctx.tenantId, alertId, studentId, caseId],
+      );
+      if (!r.rows[0]) return null;
+      const normalized = this.normalizeAlertRow(r.rows[0]);
+      this.alerts.set(this.k(ctx.tenantId, alertId), normalized);
       return normalized;
     });
   }

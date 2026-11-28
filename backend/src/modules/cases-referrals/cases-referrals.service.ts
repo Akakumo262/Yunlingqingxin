@@ -81,7 +81,8 @@ const INTERVENTION_TITLE = {
 export interface CasesReferralsDeps {
   directory?: DirectoryRepository;
   notifications?: NotificationService;
-  markAlertConverted?: (ctx: TenantCtx, alertId: string, caseId: string) => Promise<void>;
+  findAlert?: (ctx: TenantCtx, alertId: string) => Promise<{ id: string; student_id: string; status: string } | null>;
+  markAlertConverted?: (ctx: TenantCtx, alertId: string, studentId: string, caseId: string) => Promise<unknown>;
   guardianUserIdsFor?: (ctx: TenantCtx, studentId: string) => Promise<string[]>;
   recordSensitiveAccess?: (
     account: string,
@@ -106,10 +107,31 @@ function parseIfMatchVersion(headers?: Record<string, string | string[] | undefi
   if (!headers) return undefined;
   const raw = headers['if-match'] ?? headers['If-Match'];
   const val = Array.isArray(raw) ? raw[0] : raw;
-  if (!val) return undefined;
-  const cleaned = val.trim().replace(/^W\//i, '').replace(/^"|"$/g, '').replace(/^v/i, '');
-  const n = Number(cleaned);
-  return Number.isInteger(n) && n >= 1 ? n : undefined;
+  if (val === undefined) return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  const match =
+    /^(?:W\/)?"[vV]?([1-9]\d*)"$/i.exec(trimmed) ??
+    /^[vV]?([1-9]\d*)$/.exec(trimmed);
+  if (!match) {
+    throw new Problem(422, 'VALIDATION_FAILED', 'If-Match 版本号格式不合法', `收到无效的 If-Match 头：${trimmed}`);
+  }
+  const n = Number(match[1]);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Problem(422, 'VALIDATION_FAILED', 'If-Match 版本号格式不合法');
+  }
+  return n;
+}
+
+function resolveCallerVersion(
+  bodyVersion: number | undefined,
+  headers?: Record<string, string | string[] | undefined>,
+): number | undefined {
+  const headerVersion = parseIfMatchVersion(headers);
+  if (bodyVersion !== undefined && headerVersion !== undefined && bodyVersion !== headerVersion) {
+    throw new Problem(422, 'VALIDATION_FAILED', '请求体 version 与 If-Match 头不一致');
+  }
+  return bodyVersion ?? headerVersion;
 }
 
 @Injectable()
@@ -177,7 +199,14 @@ export class CasesReferralsService {
     const u = await this.directory.findUserByAccount({ tenantId }, account);
     if (!u) throw new Problem(401, 'UNAUTHENTICATED', '未登录或登录已过期');
 
-    if (route.roles !== 'public' && route.roles.length && !route.roles.some((r) => u.roles.includes(r))) {
+    const hasRole = route.roles === 'public' || !route.roles.length || route.roles.some((r) => u.roles.includes(r));
+    const hasLeaderBreakGlass =
+      !hasRole &&
+      routeName === 'caseGet' &&
+      Boolean(resourceId) &&
+      u.roles.includes(Role.schoolLeader) &&
+      Boolean(this.deps.hasBreakGlass && (await this.deps.hasBreakGlass(this.ctx(u), resourceId!, u.id)));
+    if (!hasRole && !hasLeaderBreakGlass) {
       await this.auditDeny(u, action, resourceType, purpose, resourceId, requestId);
       throw new Problem(403, 'FORBIDDEN', '当前角色无权访问');
     }
@@ -409,6 +438,30 @@ export class CasesReferralsService {
           throw err;
         }
 
+        if (b.alert_id) {
+          if (!this.deps.findAlert) {
+            throw new Problem(500, 'INTERNAL', '安全预警查询能力未就绪');
+          }
+          const alert = await this.deps.findAlert(ctx, b.alert_id);
+          if (!alert) {
+            throw new Problem(404, 'NOT_FOUND', '关联的提醒不存在');
+          }
+          try {
+            await this.directory.assertStudentInScope(ctx, u, alert.student_id);
+          } catch (scopeErr) {
+            if (scopeErr instanceof Problem && scopeErr.getStatus() === 403) {
+              await this.auditDeny(u, 'POST /cases', 'cases', req.purpose, alert.id, req.requestId);
+            }
+            throw scopeErr;
+          }
+          if (alert.student_id !== stu.id) {
+            throw new Problem(422, 'VALIDATION_FAILED', '关联的提醒与个案学生不一致');
+          }
+          if (!['open', 'acked', 'escalated'].includes(alert.status)) {
+            throw new Problem(409, 'ILLEGAL_TRANSITION', '该提醒已结案或已标记无需关注，不能再次转立案');
+          }
+        }
+
         const { caseRow, timeline } = await this.repo.createCase(ctx, {
           studentId: stu.id,
           schoolId: stu.school_id,
@@ -422,7 +475,7 @@ export class CasesReferralsService {
         });
 
         if (b.alert_id && this.deps.markAlertConverted) {
-          await this.deps.markAlertConverted(ctx, b.alert_id, caseRow.id);
+          await this.deps.markAlertConverted(ctx, b.alert_id, stu.id, caseRow.id);
         }
 
         const headTeachers = await this.directory.listUsersByRole(ctx, Role.headTeacher, {
@@ -499,7 +552,7 @@ export class CasesReferralsService {
         const u = await this.requireUser(name, account, req.purpose, req.params.id, req.requestId, tenantId);
         const ctx = this.ctx(u);
         const b = parseZod(CaseUpdateWithVersionReq, req.body);
-        const callerVersion = b.version ?? parseIfMatchVersion(req.headers);
+        const callerVersion = resolveCallerVersion(b.version, req.headers);
 
         const currentRow = await this.repo.findCase(ctx, req.params.id);
         if (!currentRow) throw new Problem(404, 'NOT_FOUND', '个案不存在');
@@ -607,6 +660,10 @@ export class CasesReferralsService {
         if (!currentRow) throw new Problem(404, 'NOT_FOUND', '个案不存在');
         await this.assertCaseInScope(ctx, u, currentRow, name, req.purpose, req.requestId);
 
+        if (currentRow.status === 'closed' || currentRow.status === 'dismissed') {
+          throw new Problem(409, 'ILLEGAL_TRANSITION', '个案已结案或关闭，不能追加干预记录');
+        }
+
         const fullNote = b.note + (b.outcome ? `（结果：${b.outcome}）` : '');
         const appended = await this.repo.appendIntervention(ctx, {
           caseRow: currentRow,
@@ -617,7 +674,11 @@ export class CasesReferralsService {
           actorRole: u.roles[0],
           actorName: u.name,
         });
-        if (!appended) throw new Problem(404, 'NOT_FOUND', '个案不存在');
+        if (!appended) {
+          const latest = await this.repo.findCase(ctx, currentRow.id);
+          if (!latest) throw new Problem(404, 'NOT_FOUND', '个案不存在');
+          throw new Problem(409, 'ILLEGAL_TRANSITION', '个案已结案或关闭，不能追加干预记录');
+        }
 
         await this.auditAllow(u, name, req.purpose, currentRow.id, req.requestId, {
           intervention_type: b.type,
@@ -748,7 +809,7 @@ export class CasesReferralsService {
         const u = await this.requireUser(name, account, req.purpose, req.params.id, req.requestId, tenantId);
         const ctx = this.ctx(u);
         const parsed = parseZod(ReferralActionWithVersionReq, req.body ?? {});
-        const callerVersion = parsed.version ?? parseIfMatchVersion(req.headers);
+        const callerVersion = resolveCallerVersion(parsed.version, req.headers);
 
         const refRow = await this.repo.findReferral(ctx, req.params.id);
         if (!refRow) throw new Problem(404, 'NOT_FOUND', '转介不存在');
@@ -810,7 +871,7 @@ export class CasesReferralsService {
         const u = await this.requireUser(name, account, req.purpose, req.params.id, req.requestId, tenantId);
         const ctx = this.ctx(u);
         const b = parseZod(ReferralFeedbackWithVersionReq, req.body);
-        const callerVersion = b.version ?? parseIfMatchVersion(req.headers);
+        const callerVersion = resolveCallerVersion(b.version, req.headers);
 
         const refRow = await this.repo.findReferral(ctx, req.params.id);
         if (!refRow) throw new Problem(404, 'NOT_FOUND', '转介不存在');

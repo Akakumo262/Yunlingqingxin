@@ -814,7 +814,7 @@ export class CasesReferralsRepository {
 
     if (!this.pool) {
       const cur = this.casesMem.get(this.k(ctx.tenantId, params.caseRow.id));
-      if (!cur) return null;
+      if (!cur || cur.status === 'closed' || cur.status === 'dismissed') return null;
       const updated: CaseRow = {
         ...cur,
         guardian_informed: cur.guardian_informed || markGuardian,
@@ -832,7 +832,7 @@ export class CasesReferralsRepository {
         `UPDATE app_runtime.cases
             SET guardian_informed = guardian_informed OR $3,
                 updated_at = $4::timestamptz
-          WHERE tenant_id = $1 AND id = $2
+          WHERE tenant_id = $1 AND id = $2 AND status NOT IN ('closed', 'dismissed')
           RETURNING *`,
         [ctx.tenantId, params.caseRow.id, markGuardian, now],
       );

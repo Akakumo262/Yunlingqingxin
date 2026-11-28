@@ -33,7 +33,7 @@ function buildHarness() {
   const safetyRepo = new SafetyAlertsRepository(null, crypto);
   const casesRepo = new CasesReferralsRepository(null, crypto);
 
-  let breakGlassAllowed = false;
+  const activeGrants: Array<{ tenantId: string; caseId: string; granteeUserId: string; expiresAtMs: number }> = [];
   let casesService!: CasesReferralsService;
   const safetyService: SafetyAlertsService = new SafetyAlertsService(
     safetyRepo,
@@ -49,10 +49,21 @@ function buildHarness() {
   casesService = new CasesReferralsService(casesRepo, audit, {
     directory,
     notifications,
-    markAlertConverted: (ctx, alertId, caseId) => safetyService.markAlertConverted(ctx, alertId, caseId),
+    findAlert: (ctx, alertId) => safetyService.findAlert(ctx, alertId),
+    markAlertConverted: (ctx, alertId, studentId, caseId) =>
+      safetyService.markAlertConverted(ctx, alertId, studentId, caseId),
     guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
     recordSensitiveAccess: (acc, sid, opts) => identityService.recordSensitive(acc, 'caseGet', sid, opts),
-    hasBreakGlass: async () => breakGlassAllowed,
+    hasBreakGlass: async (ctx, caseId, userId) => {
+      const now = Date.now();
+      return activeGrants.some(
+        (g) =>
+          g.tenantId === ctx.tenantId &&
+          g.caseId === caseId &&
+          g.granteeUserId === userId &&
+          g.expiresAtMs > now,
+      );
+    },
   });
 
   return {
@@ -66,8 +77,11 @@ function buildHarness() {
     safetyService,
     casesRepo,
     casesService,
-    setBreakGlass: (on: boolean) => {
-      breakGlassAllowed = on;
+    grantBreakGlass: (tenantId: string, caseId: string, granteeUserId: string, ttlMs = 60_000) => {
+      activeGrants.push({ tenantId, caseId, granteeUserId, expiresAtMs: Date.now() + ttlMs });
+    },
+    clearBreakGlass: () => {
+      activeGrants.length = 0;
     },
     stop: () => safetyService.stop(),
   };
@@ -330,12 +344,18 @@ test('RoleProjector redacts psychologist counseling notes for head_teacher (with
     assert.equal(JSON.stringify(htView.body).includes(psyNote), false);
     assert.equal(JSON.stringify(htView.body).includes(htNote), true);
 
-    // 开启预留 hasBreakGlass 钩子后可见
-    h.setBreakGlass(true);
-    const bgView = await h.casesService.handle('caseGet', { purpose: Purpose.crisis, params: { id: 'ca1' }, query: {} }, 'teacher01');
-    assert.equal(bgView.status, 200);
-    assert.equal(JSON.stringify(bgView.body).includes(psyNote), true);
-    h.setBreakGlass(false);
+    // 校领导 leader01（t3）未发起 breakGlass 时无权看 ca1（403）；发起四元组授权后 leader01 可看，但班主任 teacher01（t1）依然绝不可见心理教师面谈 note
+    assert.equal((await h.casesService.handle('caseGet', { purpose: Purpose.crisis, params: { id: 'ca1' }, query: {} }, 'leader01')).status, 403);
+    h.grantBreakGlass('tenant-demo', 'ca1', 't3');
+    const leaderBgView = await h.casesService.handle('caseGet', { purpose: Purpose.crisis, params: { id: 'ca1' }, query: {} }, 'leader01');
+    assert.equal(leaderBgView.status, 200);
+    assert.equal(JSON.stringify(leaderBgView.body).includes(psyNote), true);
+
+    const htDuringLeaderBg = await h.casesService.handle('caseGet', { purpose: Purpose.crisis, params: { id: 'ca1' }, query: {} }, 'teacher01');
+    assert.equal(htDuringLeaderBg.status, 200);
+    assert.equal(JSON.stringify(htDuringLeaderBg.body).includes(psyNote), false);
+    h.clearBreakGlass();
+    assert.equal((await h.casesService.handle('caseGet', { purpose: Purpose.crisis, params: { id: 'ca1' }, query: {} }, 'leader01')).status, 403);
 
     // 跨班班主任 teacher02（c2）访问 c1 个案列表为空，直调 caseGet / caseIntervention 返 403 FORBIDDEN
     const crossClassList = await h.casesService.handle('caseList', { purpose: Purpose.crisis, params: {}, query: {} }, 'teacher02');
@@ -604,6 +624,367 @@ test(
       const chainCheck = await runtime.audit.verifyChain({ tenantId: 'tenant-demo' });
       assert.equal(chainCheck.valid, true);
     } finally {
+      client.release();
+      await pool.end();
+      await app.close();
+    }
+  },
+);
+
+// 7. R1 盲审防回归（真实 RuntimeService + PostgreSQL 16 真库端到端）：
+//    - Blocker-01：leader01/psy01 发起 breakGlass 期间，leader01 自己可看受控详情，teacher01 调 GET /cases/ca1 依然绝不可见心理教师面谈 note，且跨租户 grant 互不生效；
+//    - Blocker-02：caseCreate 携带外校 o-s4 或同校跨生 s2 的 L3 alert_id 被拒（外校 403 + deny 审计、跨生 422），不建垃圾个案、受害学生预警仍 open 且 /me/help-requests 仍 followed=false；dismissed/converted 预警返 409；
+//    - Suggestion-01/02：终态（closed/dismissed）个案调 caseIntervention 返 409 ILLEGAL_TRANSITION；畸形 If-Match 返 422 VALIDATION_FAILED。
+test(
+  'R1 regression on real RuntimeService + PostgreSQL: strict 4-tuple breakGlass isolation, alert_id scope/student/status guards, terminal intervention 409 & malformed If-Match 422',
+  { skip: !process.env.DATABASE_URL },
+  async () => {
+    const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    app.setGlobalPrefix(API_PREFIX);
+    app.useGlobalFilters(new ProblemFilter());
+    await app.listen(0, '127.0.0.1');
+
+    const address = app.getHttpServer().address() as AddressInfo;
+    const base = `http://127.0.0.1:${address.port}${API_PREFIX}`;
+    const runtime = app.get(RuntimeService);
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    const client = await pool.connect();
+
+    const callHttp = async (
+      method: string,
+      path: string,
+      opts: { token?: string; purpose?: string; headers?: Record<string, string>; body?: unknown } = {},
+    ) => {
+      const headers: Record<string, string> = { 'content-type': 'application/json', ...(opts.headers ?? {}) };
+      if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+      if (opts.purpose) headers['x-purpose-code'] = opts.purpose;
+      const res = await fetch(`${base}${path}`, {
+        method,
+        headers,
+        body: method === 'GET' ? undefined : JSON.stringify(opts.body ?? {}),
+      });
+      return { status: res.status, body: (await res.json()) as any };
+    };
+
+    try {
+      await client.query(`SELECT set_config('app.tenant_id', 'tenant-demo', false)`);
+      // 为外校 o-s4 学生 s-os4-1 注入临时测试登录账号，以覆盖真实 HTTP 一键求助与 /me/help-requests 断言
+      await client.query(
+        `INSERT INTO app_runtime.directory_users
+           (tenant_id, id, account, name, roles, purposes, school_id, school_name, class_id, class_name, student_id, nickname, status)
+         VALUES ('tenant-demo', 'u-os4-r1', 'student_os4_r1', '乡镇生1', ARRAY['student'], ARRAY['PUR-01', 'PUR-02'], 'o-s4', '演示乡镇中学', 'c-os4-1', '八年级（1）班', 's-os4-1', '山风1', 'active')
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
+      );
+
+      const psyToken = (await callHttp('POST', '/auth/dev-login', { body: { account: 'psy01' } })).body.access_token as string;
+      const leaderToken = (await callHttp('POST', '/auth/dev-login', { body: { account: 'leader01' } })).body.access_token as string;
+      const teacherToken = (await callHttp('POST', '/auth/dev-login', { body: { account: 'teacher01' } })).body.access_token as string;
+      const stu2Token = (await callHttp('POST', '/auth/dev-login', { body: { account: 'student02' } })).body.access_token as string;
+      const stuOs4Token = (await callHttp('POST', '/auth/dev-login', { body: { account: 'student_os4_r1' } })).body.access_token as string;
+
+      // ── Part A: Blocker-01 真实 RuntimeService 四元组破窗隔离 ──
+      const secretCounseling = 'R1真库机密：周老师私密面谈原文绝不可因校领导破窗而泄露给班主任';
+      const addIv = await callHttp('POST', '/cases/ca1/interventions', {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { type: 'counseling', note: secretCounseling },
+      });
+      assert.equal(addIv.status, 201);
+
+      // 未发起 breakGlass 前，校领导访问 GET /cases/ca1 必返 403 FORBIDDEN
+      const leaderBeforeBg = await callHttp('GET', '/cases/ca1', { token: leaderToken, purpose: 'PUR-02' });
+      assert.equal(leaderBeforeBg.status, 403);
+      assert.equal(leaderBeforeBg.body.code, 'FORBIDDEN');
+
+      // 校领导 leader01 对 ca1 发起合法紧急访问
+      const leaderBg = await callHttp('POST', '/cases/ca1/break-glass', {
+        token: leaderToken,
+        purpose: 'PUR-02',
+        body: { reason: 'R1回归验证：学生紧急情况需校领导临时查看既往支持安排以便协调家长。', minutes: 30 },
+      });
+      assert.equal(leaderBg.status, 201);
+      assert.equal(leaderBg.body.case_id, 'ca1');
+
+      // 破窗有效期内，leader01 本人带 PUR-02 查看 ca1 正常可见受控详情（错误目的码仍返 403 PURPOSE_DENIED）
+      const leaderWrongPurpose = await callHttp('GET', '/cases/ca1', { token: leaderToken, purpose: 'PUR-03' });
+      assert.equal(leaderWrongPurpose.status, 403);
+      assert.equal(leaderWrongPurpose.body.code, 'PURPOSE_DENIED');
+
+      const leaderAfterBg = await callHttp('GET', '/cases/ca1', { token: leaderToken, purpose: 'PUR-02' });
+      assert.equal(leaderAfterBg.status, 200);
+      assert.equal(leaderAfterBg.body.id, 'ca1');
+      assert.equal(JSON.stringify(leaderAfterBg.body).includes(secretCounseling), true);
+
+      // 核心安全断言：在同一破窗有效期内，本班班主任 teacher01 调 GET /cases/ca1 或 POST /cases/ca1/interventions 绝不可见心理教师面谈 note！
+      const htViewDuringBg = await callHttp('GET', '/cases/ca1', { token: teacherToken, purpose: 'PUR-02' });
+      assert.equal(htViewDuringBg.status, 200);
+      assert.equal(JSON.stringify(htViewDuringBg.body).includes(secretCounseling), false);
+      assert.equal(JSON.stringify(htViewDuringBg.body).includes('愿意表达，主要困扰是睡眠和同伴关系'), false);
+
+      const htPostDuringBg = await callHttp('POST', '/cases/ca1/interventions', {
+        token: teacherToken,
+        purpose: 'PUR-02',
+        body: { type: 'talk', note: '班主任课间观察：情绪平稳' },
+      });
+      assert.equal(htPostDuringBg.status, 201);
+      assert.equal(JSON.stringify(htPostDuringBg.body).includes('班主任课间观察：情绪平稳'), true);
+      assert.equal(JSON.stringify(htPostDuringBg.body).includes(secretCounseling), false);
+
+      // psy01 对另一新建 L2 个案发起 breakGlass 时，teacher01 仍不可见 note，且未自己破窗的 leader01 仍返 403；跨租户 grant 互不生效
+      const createdL2 = await callHttp('POST', '/cases', {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's10', level: 'L2' },
+      });
+      assert.equal(createdL2.status, 201);
+      const l2CaseId = createdL2.body.id as string;
+      const secretL2Note = 'R1真库机密2：s10私密面谈记录';
+      await callHttp('POST', `/cases/${l2CaseId}/interventions`, {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { type: 'counseling', note: secretL2Note },
+      });
+      assert.equal(
+        (
+          await callHttp('POST', `/cases/${l2CaseId}/break-glass`, {
+            token: psyToken,
+            purpose: 'PUR-02',
+            body: { reason: 'R1回归验证：心理教师深夜复盘紧急情况发起破窗记录。', minutes: 30 },
+          })
+        ).status,
+        201,
+      );
+      const htOnL2 = await callHttp('GET', `/cases/${l2CaseId}`, { token: teacherToken, purpose: 'PUR-02' });
+      assert.equal(htOnL2.status, 200);
+      assert.equal(JSON.stringify(htOnL2.body).includes(secretL2Note), false);
+      assert.equal((await callHttp('GET', `/cases/${l2CaseId}`, { token: leaderToken, purpose: 'PUR-02' })).status, 403);
+
+      // 跨租户 grant 互不生效验证（正向与反向）
+      assert.equal(await runtime.hasActiveBreakGlass({ tenantId: 'tenant-demo', userId: 't3' }, 'ca1', 't3'), true);
+      assert.equal(await runtime.hasActiveBreakGlass({ tenantId: 'tenant-demo', userId: 't1' }, 'ca1', 't1'), false);
+      assert.equal(await runtime.hasActiveBreakGlass({ tenantId: 'tenant-other-bg', userId: 't3' }, 'ca1', 't3'), false);
+      runtime.recordBreakGlassGrant({
+        id: 'ag-cross-tenant-1',
+        tenantId: 'tenant-other-bg',
+        caseId: l2CaseId,
+        granteeUserId: 't3',
+        granteeAccount: 'leader01',
+        expiresAtMs: Date.now() + 600_000,
+      });
+      assert.equal((await callHttp('GET', `/cases/${l2CaseId}`, { token: leaderToken, purpose: 'PUR-02' })).status, 403);
+
+      // ── Part B: Blocker-02 跨校 / 跨生 / 终态 alert_id 立案前置拦截与 SQL 锁定 ──
+      const os4Help = await callHttp('POST', '/signals', {
+        token: stuOs4Token,
+        purpose: 'PUR-02',
+        body: { source: 'one_click_help', contact_preference: ['teacher'] },
+      });
+      assert.equal(os4Help.status, 201);
+      const alOs4 = os4Help.body.alert_id as string;
+
+      const s2Help = await callHttp('POST', '/signals', {
+        token: stu2Token,
+        purpose: 'PUR-02',
+        body: { source: 'one_click_help', contact_preference: ['psychologist'] },
+      });
+      assert.equal(s2Help.status, 201);
+      const alS2 = s2Help.body.alert_id as string;
+
+      const casesCountBefore = (
+        await client.query(`SELECT count(*)::int AS n FROM app_runtime.cases WHERE tenant_id = 'tenant-demo'`)
+      ).rows[0].n as number;
+
+      // 1) 携带外校 o-s4 学生的 L3 alert_id 立案 -> 403 FORBIDDEN + 持久化 deny 审计 + 不建案 + 预警保持 open + 受害生 followed=false
+      const crossSchoolCreate = await callHttp('POST', '/cases', {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's1', alert_id: alOs4, level: 'L1' },
+      });
+      assert.equal(crossSchoolCreate.status, 403);
+      assert.equal(crossSchoolCreate.body.code, 'FORBIDDEN');
+
+      const denyAuditHit = await client.query(
+        `SELECT 1 FROM app_runtime.audit_events
+          WHERE tenant_id = 'tenant-demo' AND actor_id = 't2' AND action = 'POST /cases' AND resource_id = $1 AND result = 'deny'`,
+        [alOs4],
+      );
+      assert.equal(denyAuditHit.rowCount, 1);
+
+      const os4AlertRow = (
+        await client.query(`SELECT status, case_id FROM app_runtime.safety_alerts WHERE tenant_id = 'tenant-demo' AND id = $1`, [alOs4])
+      ).rows[0];
+      assert.equal(os4AlertRow.status, 'open');
+      assert.equal(os4AlertRow.case_id, null);
+
+      const os4HelpProgress = await callHttp('GET', '/me/help-requests', { token: stuOs4Token, purpose: 'PUR-02' });
+      assert.equal(os4HelpProgress.status, 200);
+      const os4ReqItem = (os4HelpProgress.body as any[]).find((x) => x.id === alOs4);
+      assert.ok(os4ReqItem);
+      assert.equal(os4ReqItem.steps[1].done, false);
+      assert.equal(os4ReqItem.steps[2].done, false);
+      assert.equal(String(os4ReqItem.status_text).includes('聊过了'), false);
+
+      // 2) 携带同校不同学生 s2 的 L3 alert_id 为 s1 立案 -> 422 VALIDATION_FAILED + 不建案 + 预警保持 open + 受害生 followed=false
+      const crossStudentCreate = await callHttp('POST', '/cases', {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's1', alert_id: alS2, level: 'L1' },
+      });
+      assert.equal(crossStudentCreate.status, 422);
+      assert.equal(crossStudentCreate.body.code, 'VALIDATION_FAILED');
+
+      const s2AlertRow = (
+        await client.query(`SELECT status, case_id FROM app_runtime.safety_alerts WHERE tenant_id = 'tenant-demo' AND id = $1`, [alS2])
+      ).rows[0];
+      assert.equal(s2AlertRow.status, 'open');
+      assert.equal(s2AlertRow.case_id, null);
+
+      const s2HelpProgress = await callHttp('GET', '/me/help-requests', { token: stu2Token, purpose: 'PUR-02' });
+      assert.equal(s2HelpProgress.status, 200);
+      const s2ReqItem = (s2HelpProgress.body as any[]).find((x) => x.id === alS2);
+      assert.ok(s2ReqItem);
+      assert.equal(s2ReqItem.steps[1].done, false);
+      assert.equal(s2ReqItem.steps[2].done, false);
+      assert.equal(String(s2ReqItem.status_text).includes('聊过了'), false);
+
+      // 3) 携带不存在的 alert_id -> 404 NOT_FOUND
+      const missingAlertCreate = await callHttp('POST', '/cases', {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's1', alert_id: 'al-not-found-999', level: 'L1' },
+      });
+      assert.equal(missingAlertCreate.status, 404);
+      assert.equal(missingAlertCreate.body.code, 'NOT_FOUND');
+
+      // 确认以上全部拒绝路径均未在 app_runtime.cases 产生任何垃圾个案
+      const casesAfterRejects = (
+        await client.query(`SELECT count(*)::int AS n FROM app_runtime.cases WHERE tenant_id = 'tenant-demo'`)
+      ).rows[0].n as number;
+      assert.equal(casesAfterRejects, casesCountBefore);
+
+      // 4) 携带已 dismissed 或已 converted 的同生预警 -> 409 ILLEGAL_TRANSITION（不重复建案）
+      const sigDismiss = await callHttp('POST', '/signals', {
+        token: teacherToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's11', source: 'teacher_observation', message: '课堂走神观察1' },
+      });
+      const alDismissed = sigDismiss.body.alert_id as string;
+      assert.equal(
+        (await callHttp('POST', `/alerts/${alDismissed}/dismiss`, { token: teacherToken, purpose: 'PUR-02', body: { reason: '已当面了解无需关注' } }))
+          .status,
+        200,
+      );
+      const fromDismissed = await callHttp('POST', '/cases', {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's11', alert_id: alDismissed, level: 'L1' },
+      });
+      assert.equal(fromDismissed.status, 409);
+      assert.equal(fromDismissed.body.code, 'ILLEGAL_TRANSITION');
+
+      const sigConvert = await callHttp('POST', '/signals', {
+        token: teacherToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's11', source: 'teacher_observation', message: '课堂走神观察2' },
+      });
+      const alConvert = sigConvert.body.alert_id as string;
+      const validConvertedCase = await callHttp('POST', '/cases', {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's11', alert_id: alConvert, level: 'L1' },
+      });
+      assert.equal(validConvertedCase.status, 201);
+      const s11CaseId = validConvertedCase.body.id as string;
+
+      const duplicateConvert = await callHttp('POST', '/cases', {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { student_id: 's11', alert_id: alConvert, level: 'L1' },
+      });
+      assert.equal(duplicateConvert.status, 409);
+      assert.equal(duplicateConvert.body.code, 'ILLEGAL_TRANSITION');
+
+      const casesAfterOneValid = (
+        await client.query(`SELECT count(*)::int AS n FROM app_runtime.cases WHERE tenant_id = 'tenant-demo'`)
+      ).rows[0].n as number;
+      assert.equal(casesAfterOneValid, casesCountBefore + 1);
+
+      // 底层 SQL 双重锁验证：即便直调 SafetyAlertsRepository.convertAlertForCase 传错 student_id 也绝不改写
+      const directRepo = new SafetyAlertsRepository(pool, runtime.crypto);
+      const mismatchSql = await directRepo.convertAlertForCase({ tenantId: 'tenant-demo' }, alS2, 's1', 'ca1');
+      assert.equal(mismatchSql, null);
+      const s2StillOpen = (
+        await client.query(`SELECT status, case_id FROM app_runtime.safety_alerts WHERE tenant_id = 'tenant-demo' AND id = $1`, [alS2])
+      ).rows[0];
+      assert.equal(s2StillOpen.status, 'open');
+      assert.equal(s2StillOpen.case_id, null);
+
+      // ── Part C: Suggestion-01（终态个案禁追加干预 409）& Suggestion-02（畸形 If-Match 返 422） ──
+      for (const badHeader of ['"abc"', '"0"', '"-2"', '""', '*']) {
+        const badRes = await callHttp('PATCH', `/cases/${s11CaseId}`, {
+          token: psyToken,
+          purpose: 'PUR-02',
+          headers: { 'if-match': badHeader },
+          body: { status: 'dismissed' },
+        });
+        assert.equal(badRes.status, 422, `Expected 422 for If-Match=${badHeader}, got ${badRes.status}`);
+        assert.equal(badRes.body.code, 'VALIDATION_FAILED');
+      }
+      const mismatchBoth = await callHttp('PATCH', `/cases/${s11CaseId}`, {
+        token: psyToken,
+        purpose: 'PUR-02',
+        headers: { 'if-match': '"1"' },
+        body: { version: 2, status: 'dismissed' },
+      });
+      assert.equal(mismatchBoth.status, 422);
+      assert.equal(mismatchBoth.body.code, 'VALIDATION_FAILED');
+
+      // 合法 If-Match: "1" 将 s11CaseId 置为终态 dismissed -> 此后调 caseIntervention 必返 409 ILLEGAL_TRANSITION
+      const dismissS11 = await callHttp('PATCH', `/cases/${s11CaseId}`, {
+        token: psyToken,
+        purpose: 'PUR-02',
+        headers: { 'if-match': '"1"' },
+        body: { status: 'dismissed' },
+      });
+      assert.equal(dismissS11.status, 200);
+      assert.equal(dismissS11.body.status, 'dismissed');
+
+      const ivOnDismissed = await callHttp('POST', `/cases/${s11CaseId}/interventions`, {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { type: 'talk', note: '已关闭个案不可追加干预' },
+      });
+      assert.equal(ivOnDismissed.status, 409);
+      assert.equal(ivOnDismissed.body.code, 'ILLEGAL_TRANSITION');
+
+      // 将 l2CaseId 正常结案 closed -> 此后调 caseIntervention 同样必返 409 ILLEGAL_TRANSITION
+      await callHttp('PATCH', `/cases/${l2CaseId}`, {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: {
+          status: 'following',
+          plan: { goal: '恢复规律作息', owner: '周老师', frequency: '每周一次', review_at: '2026-12-20' },
+        },
+      });
+      const closeL2 = await callHttp('PATCH', `/cases/${l2CaseId}`, {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { status: 'closed', close_summary: 'R1回归验证结案摘要' },
+      });
+      assert.equal(closeL2.status, 200);
+      assert.equal(closeL2.body.status, 'closed');
+
+      const ivOnClosed = await callHttp('POST', `/cases/${l2CaseId}/interventions`, {
+        token: psyToken,
+        purpose: 'PUR-02',
+        body: { type: 'counseling', note: '已结案个案不可追加干预' },
+      });
+      assert.equal(ivOnClosed.status, 409);
+      assert.equal(ivOnClosed.body.code, 'ILLEGAL_TRANSITION');
+    } finally {
+      await client
+        .query(`DELETE FROM app_runtime.directory_users WHERE tenant_id = 'tenant-demo' AND id = 'u-os4-r1'`)
+        .catch(() => undefined);
       client.release();
       await pool.end();
       await app.close();

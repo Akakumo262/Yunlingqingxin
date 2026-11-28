@@ -151,6 +151,17 @@ export class RuntimeService implements OnModuleDestroy {
   public readonly casesReferralsService: CasesReferralsService;
 
   private readonly seenMockNoticeIds = new Set<string>();
+  private readonly breakGlassGrants = new Map<
+    string,
+    {
+      id: string;
+      tenantId: string;
+      caseId: string;
+      granteeUserId: string;
+      granteeAccount: string;
+      expiresAtMs: number;
+    }
+  >();
   private readonly ready: Promise<void>;
 
   constructor() {
@@ -211,7 +222,9 @@ export class RuntimeService implements OnModuleDestroy {
     this.casesReferralsService = new CasesReferralsService(casesRepo, this.audit, {
       directory: this.directory,
       notifications: this.notifications,
-      markAlertConverted: (ctx, alertId, caseId) => this.safetyAlertsService.markAlertConverted(ctx, alertId, caseId),
+      findAlert: (ctx, alertId) => this.safetyAlertsService.findAlert(ctx, alertId),
+      markAlertConverted: (ctx, alertId, studentId, caseId) =>
+        this.safetyAlertsService.markAlertConverted(ctx, alertId, studentId, caseId),
       guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
       recordSensitiveAccess: (acc, sid, opts) => this.identityDailyService.recordSensitive(acc, 'caseGet', sid, opts),
       resolveApprovedInstitution: async (_ctx, instId) => {
@@ -223,14 +236,7 @@ export class RuntimeService implements OnModuleDestroy {
           : null;
         return dyn ? { id: String(dyn.id), name: String(dyn.name) } : null;
       },
-      hasBreakGlass: async (_ctx, caseId, _userId) => {
-        const grants = this.mock.call('accessGrantList', { token: 'mock.audit01' });
-        if (!Array.isArray(grants.body)) return false;
-        const now = Date.now();
-        return (grants.body as JsonRecord[]).some(
-          (g) => g.case_id === caseId && Date.parse(String(g.expires_at ?? '')) > now,
-        );
-      },
+      hasBreakGlass: (ctx, caseId, userId) => this.hasActiveBreakGlass(ctx, caseId, userId),
     });
 
     this.snapshotInitialMockNotices();
@@ -240,6 +246,43 @@ export class RuntimeService implements OnModuleDestroy {
   async onModuleDestroy() {
     this.safetyAlertsService.stop();
     await this.pool?.end();
+  }
+
+  public recordBreakGlassGrant(grant: {
+    id: string;
+    tenantId: string;
+    caseId: string;
+    granteeUserId: string;
+    granteeAccount: string;
+    expiresAtMs: number;
+  }) {
+    if (!grant.tenantId || !grant.caseId || !grant.granteeUserId || !Number.isFinite(grant.expiresAtMs)) {
+      return;
+    }
+    this.breakGlassGrants.set(`${grant.tenantId}:${grant.id}`, grant);
+  }
+
+  public async hasActiveBreakGlass(ctx: TenantCtx, caseId: string, userId: string): Promise<boolean> {
+    if (!ctx?.tenantId || !caseId || !userId) return false;
+    const actor =
+      (await this.directory.findUserById({ tenantId: ctx.tenantId }, userId)) ??
+      (await this.directory.findUserByAccount({ tenantId: ctx.tenantId }, userId));
+    if (!actor || actor.tenant_id !== ctx.tenantId) return false;
+    if (!actor.roles.includes('psychologist' as Role) && !actor.roles.includes('school_leader' as Role)) {
+      return false;
+    }
+    const now = Date.now();
+    for (const g of this.breakGlassGrants.values()) {
+      if (
+        g.tenantId === ctx.tenantId &&
+        g.caseId === caseId &&
+        (g.granteeUserId === actor.id || g.granteeAccount === actor.account) &&
+        g.expiresAtMs > now
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private snapshotInitialMockNotices() {
@@ -331,7 +374,14 @@ export class RuntimeService implements OnModuleDestroy {
       if (!found) throw new Problem(401, 'UNAUTHENTICATED', '账号不存在或已停用');
       dbUser = found;
 
-      if (route.roles.length && !route.roles.some((r) => found.roles.includes(r))) {
+      const hasRole = !route.roles.length || route.roles.some((r) => found.roles.includes(r));
+      const hasLeaderBreakGlass =
+        !hasRole &&
+        name === 'caseGet' &&
+        Boolean(params.id) &&
+        found.roles.includes('school_leader' as Role) &&
+        (await this.hasActiveBreakGlass({ tenantId: found.tenant_id, userId: found.id }, params.id, found.id));
+      if (!hasRole && !hasLeaderBreakGlass) {
         await this.audit.recordPersistent(
           {
             actorId: found.id,
@@ -543,9 +593,18 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    if (breakGlassTarget && response.body && typeof response.body === 'object') {
-      (response.body as JsonRecord).case_id = breakGlassTarget.id;
-      (response.body as JsonRecord).case_no = breakGlassTarget.case_no;
+    if (breakGlassTarget && dbUser && response.body && typeof response.body === 'object') {
+      const grantBody = response.body as JsonRecord;
+      grantBody.case_id = breakGlassTarget.id;
+      grantBody.case_no = breakGlassTarget.case_no;
+      this.recordBreakGlassGrant({
+        id: String(grantBody.id ?? `ag-${randomUUID()}`),
+        tenantId: dbUser.tenant_id,
+        caseId: breakGlassTarget.id,
+        granteeUserId: dbUser.id,
+        granteeAccount: dbUser.account,
+        expiresAtMs: Date.parse(String(grantBody.expires_at ?? '')),
+      });
     }
     if (name === 'followUps' && dbUser && Array.isArray(response.body)) {
       const talkOnly = (response.body as JsonRecord[]).filter((item) => item.from === 'talk');
@@ -742,9 +801,26 @@ export class RuntimeService implements OnModuleDestroy {
             original &&
             typeof original === 'object'
           ) {
-            (result.body as JsonRecord).case_id = String((original as JsonRecord).case_id ?? params.id);
-            if ((original as JsonRecord).case_no) {
-              (result.body as JsonRecord).case_no = String((original as JsonRecord).case_no);
+            const grantBody = result.body as JsonRecord;
+            const origGrant = original as JsonRecord;
+            const realCaseId = String(origGrant.case_id ?? params.id ?? '');
+            grantBody.case_id = realCaseId;
+            if (origGrant.case_no) {
+              grantBody.case_no = String(origGrant.case_no);
+            }
+            if (origGrant.expires_at) {
+              grantBody.expires_at = String(origGrant.expires_at);
+            }
+            const replayActor = await this.directory.findUserByAccount({ tenantId }, row.account);
+            if (replayActor && realCaseId) {
+              this.recordBreakGlassGrant({
+                id: String(origGrant.id ?? grantBody.id ?? `ag-replay-${row.id}`),
+                tenantId,
+                caseId: realCaseId,
+                granteeUserId: replayActor.id,
+                granteeAccount: replayActor.account,
+                expiresAtMs: Date.parse(String(origGrant.expires_at ?? grantBody.expires_at ?? '')),
+              });
             }
           }
           this.collectIds(original, result.body, idMap);
