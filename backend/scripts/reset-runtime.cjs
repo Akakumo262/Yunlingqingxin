@@ -62,6 +62,13 @@ const pool = new Pool({ connectionString: url });
       app_runtime.cases,
       app_runtime.case_interventions,
       app_runtime.case_referrals,
+      app_runtime.contents,
+      app_runtime.content_review_logs,
+      app_runtime.career_cards,
+      app_runtime.content_collections,
+      app_runtime.content_favorites,
+      app_runtime.content_completions,
+      app_runtime.content_feedbacks,
       app_runtime.notifications,
       app_runtime.guardian_task_progress,
       app_runtime.tenant_registry,
@@ -426,8 +433,116 @@ const pool = new Pool({ connectionString: url });
       ],
     );
 
+    // 11. Seed Contents, Review Logs, Career Cards, Collections & Initial Student Interactions (never touch cnt.content_source / cnt.content_discovery)
+    for (let idx = 0; idx < fixtures.CONTENTS.length; idx += 1) {
+      const c = fixtures.CONTENTS[idx];
+      const createdAt = c.published_at || new Date(now - (idx + 1) * HOUR).toISOString();
+      await client.query(
+        `INSERT INTO app_runtime.contents
+           (tenant_id, id, channel, type, title, summary, body, cover_url, video_url, duration, minutes,
+            source, author, license, age_label, status, tags, takeaways, reviewed_by, published_at,
+            version, sort_order, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                 $12, $13, $14, $15, $16, $17::text[], $18::text[], $19, $20::timestamptz,
+                 1, $21, $22::timestamptz, $22::timestamptz)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           channel = EXCLUDED.channel, type = EXCLUDED.type, title = EXCLUDED.title,
+           summary = EXCLUDED.summary, body = EXCLUDED.body, cover_url = EXCLUDED.cover_url,
+           video_url = EXCLUDED.video_url, duration = EXCLUDED.duration, minutes = EXCLUDED.minutes,
+           source = EXCLUDED.source, author = EXCLUDED.author, license = EXCLUDED.license,
+           age_label = EXCLUDED.age_label, status = EXCLUDED.status, tags = EXCLUDED.tags,
+           takeaways = EXCLUDED.takeaways, reviewed_by = EXCLUDED.reviewed_by,
+           published_at = EXCLUDED.published_at, version = 1, sort_order = EXCLUDED.sort_order,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          tid,
+          c.id,
+          c.channel,
+          c.type,
+          c.title,
+          c.summary ?? '',
+          c.body,
+          c.cover_url ?? null,
+          c.video_url ?? null,
+          c.duration ?? null,
+          c.minutes,
+          c.source,
+          c.author,
+          c.license,
+          c.age_label ?? '初中—高中',
+          c.status,
+          c.tags ?? [],
+          c.takeaways ?? [],
+          c.reviewed_by ?? null,
+          c.published_at ?? null,
+          idx + 1,
+          createdAt,
+        ],
+      );
+    }
+
+    const reviewSeeds = [
+      ['crl-seed-1', 'ct11', 'ai', 'pass', null, 'AI 机审', null, new Date(now - 5 * HOUR).toISOString()],
+      ['crl-seed-2', 'ct12', 'ai', 'pass', null, 'AI 机审', null, new Date(now - 2 * DAY).toISOString()],
+      ['crl-seed-3', 'ct12', 'team', 'pass', 'o1', '平台运营', null, new Date(now - 1 * DAY).toISOString()],
+      ['crl-seed-4', 'ct13', 'ai', 'reject', null, 'AI 机审', '缺少授权证明', new Date(now - 3 * HOUR).toISOString()],
+    ];
+    for (const [rid, cid, stage, res, revId, revName, reason, atIso] of reviewSeeds) {
+      await client.query(
+        `INSERT INTO app_runtime.content_review_logs
+           (tenant_id, id, content_id, stage, result, reviewer_id, reviewer_name, reason, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz)
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
+        [tid, rid, cid, stage, res, revId, revName, reason, atIso],
+      );
+    }
+
+    for (let idx = 0; idx < fixtures.CAREER_CARDS.length; idx += 1) {
+      const cc = fixtures.CAREER_CARDS[idx];
+      await client.query(
+        `INSERT INTO app_runtime.career_cards
+           (tenant_id, id, type, title, tagline, region, sections, source, updated_at, sort_order)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           type = EXCLUDED.type, title = EXCLUDED.title, tagline = EXCLUDED.tagline,
+           region = EXCLUDED.region, sections = EXCLUDED.sections, source = EXCLUDED.source,
+           updated_at = EXCLUDED.updated_at, sort_order = EXCLUDED.sort_order`,
+        [tid, cc.id, cc.type, cc.title, cc.tagline, cc.region, JSON.stringify(cc.sections ?? []), cc.source, cc.updated_at, idx + 1],
+      );
+    }
+
+    for (let idx = 0; idx < fixtures.COLLECTIONS.length; idx += 1) {
+      const col = fixtures.COLLECTIONS[idx];
+      await client.query(
+        `INSERT INTO app_runtime.content_collections
+           (tenant_id, id, title, intro, channel, content_ids, sort_order)
+         VALUES ($1, $2, $3, $4, $5, $6::text[], $7)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           title = EXCLUDED.title, intro = EXCLUDED.intro, channel = EXCLUDED.channel,
+           content_ids = EXCLUDED.content_ids, sort_order = EXCLUDED.sort_order`,
+        [tid, col.id, col.title, col.intro, col.channel, col.ids ?? [], idx + 1],
+      );
+    }
+
+    for (const favId of ['psy14', 'lrn01', 'car01']) {
+      await client.query(
+        `INSERT INTO app_runtime.content_favorites (tenant_id, user_id, content_id)
+         VALUES ($1, 's1', $2)
+         ON CONFLICT (tenant_id, user_id, content_id) DO NOTHING`,
+        [tid, favId],
+      );
+    }
+    for (const doneId of ['ct1', 'psy14', 'lrn01']) {
+      await client.query(
+        `INSERT INTO app_runtime.content_completions (tenant_id, user_id, content_id)
+         VALUES ($1, 's1', $2)
+         ON CONFLICT (tenant_id, user_id, content_id) DO NOTHING`,
+        [tid, doneId],
+      );
+    }
+
     await client.query('COMMIT');
-    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办与个案转介）');
+    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办、个案转介与内容生涯）');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;
