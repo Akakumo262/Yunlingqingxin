@@ -1,4 +1,4 @@
-﻿-- 独立打卡仓储补丁。保留不透明字符串 ID，避免与 UUID 种子主键冲突。
+-- 独立打卡仓储补丁。保留不透明字符串 ID，避免与 UUID 种子主键冲突。
 CREATE SCHEMA IF NOT EXISTS app_runtime;
 
 ALTER TABLE app_runtime.check_ins ADD COLUMN IF NOT EXISTS client_ts TIMESTAMPTZ;
@@ -7,9 +7,16 @@ ALTER TABLE app_runtime.check_ins ALTER COLUMN created_at SET DEFAULT now();
 -- 旧版本使用部分唯一索引。独立仓储使用显式约束支持 ON CONFLICT 幂等写入。
 DROP INDEX IF EXISTS app_runtime.check_ins_tenant_student_client_idx;
 DO $$ BEGIN
-  ALTER TABLE app_runtime.check_ins
-    ADD CONSTRAINT check_ins_tenant_student_client_uniq UNIQUE (tenant_id, student_id, client_id);
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'check_ins_tenant_student_client_uniq'
+      AND conrelid = 'app_runtime.check_ins'::regclass
+  ) THEN
+    ALTER TABLE app_runtime.check_ins
+      ADD CONSTRAINT check_ins_tenant_student_client_uniq UNIQUE (tenant_id, student_id, client_id);
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS check_ins_tenant_student_created_idx
   ON app_runtime.check_ins (tenant_id, student_id, created_at DESC, id DESC);
