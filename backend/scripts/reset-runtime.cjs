@@ -59,6 +59,9 @@ const pool = new Pool({ connectionString: url });
       app_runtime.safety_deliveries,
       app_runtime.safety_supervisions,
       app_runtime.safety_observations,
+      app_runtime.cases,
+      app_runtime.case_interventions,
+      app_runtime.case_referrals,
       app_runtime.notifications,
       app_runtime.guardian_task_progress,
       app_runtime.tenant_registry,
@@ -126,6 +129,14 @@ const pool = new Pool({ connectionString: url });
       {
         account: 'teacher02', id: 't5', name: '张老师', roles: ['head_teacher'], purposes: ['PUR-01', 'PUR-02'],
         tenant_id: tid, school_name: '演示第二中学', class_id: 'c2', class_name: '八年级（4）班',
+      },
+      {
+        account: 'psy02', id: 't6', name: '林老师', roles: ['psychologist'], purposes: ['PUR-01', 'PUR-02'],
+        tenant_id: tid, school_name: '演示第二中学',
+      },
+      {
+        account: 'inst02', id: 'i2', name: '陈主任', roles: ['institution'], purposes: ['PUR-02'],
+        tenant_id: tid, institution_name: '演示心理咨询中心',
       },
     ];
     for (const u of [...fixtures.USERS, ...extraUsers]) {
@@ -299,8 +310,124 @@ const pool = new Pool({ connectionString: url });
       );
     }
 
+    // 10. Seed Cases, Interventions & Referrals (all sensitive fields encrypted via CryptoEnvelopeService)
+    const reviewDate = new Date(now - 11 * DAY).toISOString().slice(0, 10);
+    const ca1CreatedAt = new Date(now - 3 * DAY + HOUR).toISOString();
+    const ca1UpdatedAt = new Date(now - 1 * DAY).toISOString();
+    const ca1SummaryEnc = encryptEnvelope(
+      'cases_referrals',
+      JSON.stringify({
+        plan: {
+          goal: '两周内恢复规律作息，能和同桌正常相处',
+          owner: '周老师（主责）、李老师（日常观察）',
+          frequency: '每周一次面谈，班主任每日留意',
+          review_at: reviewDate,
+        },
+      }),
+      { tenantId: tid, table: 'app_runtime.cases', recordId: 'ca1', subjectId: 's5', field: 'summary' },
+    );
+    await client.query(
+      `INSERT INTO app_runtime.cases
+         (tenant_id, id, case_no, student_id, school_id, class_id, alert_id, level, status, owner_id, owner_name,
+          guardian_informed, version, summary_ciphertext, summary_iv, summary_tag, key_version, created_at, updated_at)
+       VALUES ($1, 'ca1', 'YL-2026-0001', 's5', 'o-s1', $2, 'al2', 'L2', 'following', 't2', '周老师',
+               true, 1, $3, $4, $5, 1, $6::timestamptz, $7::timestamptz)`,
+      [tid, fixtures.CLASS_ID, ca1SummaryEnc.ciphertext, ca1SummaryEnc.iv, ca1SummaryEnc.tag, ca1CreatedAt, ca1UpdatedAt],
+    );
+
+    const ca1Entries = [
+      ['ev1', 'created', null, '建立个案', 't2', 'psychologist', '周老师', '由班主任谈话记录转入', new Date(now - 3 * DAY + HOUR).toISOString()],
+      ['ev2', 'status', null, '进入跟进中', 't2', 'psychologist', '周老师', '已制定支持计划，已告知监护人', new Date(now - 3 * DAY + 90 * MIN).toISOString()],
+      ['ev3', 'intervention', 'counseling', '面谈辅导', 't2', 'psychologist', '周老师', '愿意表达，主要困扰是睡眠和同伴关系。约定睡前不看手机。', ca1UpdatedAt],
+    ];
+    for (const [evId, entryType, intType, title, actorId, actorRole, actorName, noteText, atIso] of ca1Entries) {
+      const noteEnc = encryptEnvelope('cases_referrals', noteText, {
+        tenantId: tid,
+        table: 'app_runtime.case_interventions',
+        recordId: evId,
+        subjectId: 's5',
+        field: 'note',
+      });
+      await client.query(
+        `INSERT INTO app_runtime.case_interventions
+           (tenant_id, id, case_id, student_id, entry_type, intervention_type, title, actor_id, actor_role, actor_name,
+            note_ciphertext, note_iv, note_tag, key_version, created_at)
+         VALUES ($1, $2, 'ca1', 's5', $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12::timestamptz)`,
+        [tid, evId, entryType, intType, title, actorId, actorRole, actorName, noteEnc.ciphertext, noteEnc.iv, noteEnc.tag, atIso],
+      );
+    }
+
+    // Seed historical closed case ca2 + completed referral rf1 (encrypted package + feedback)
+    const ca2CreatedAt = new Date(now - 14 * DAY).toISOString();
+    const ca2ClosedAt = new Date(now - 8 * DAY).toISOString();
+    const ca2SummaryEnc = encryptEnvelope(
+      'cases_referrals',
+      JSON.stringify({
+        plan: {
+          goal: '缓解考前紧张与入睡困难',
+          owner: '周老师',
+          frequency: '每周一次',
+          review_at: new Date(now - 9 * DAY).toISOString().slice(0, 10),
+        },
+      }),
+      { tenantId: tid, table: 'app_runtime.cases', recordId: 'ca2', subjectId: 's12', field: 'summary' },
+    );
+    const ca2CloseEnc = encryptEnvelope('cases_referrals', '已完成支持闭环并恢复正常作息，转为日常观察。', {
+      tenantId: tid,
+      table: 'app_runtime.cases',
+      recordId: 'ca2',
+      subjectId: 's12',
+      field: 'close_summary',
+    });
+    await client.query(
+      `INSERT INTO app_runtime.cases
+         (tenant_id, id, case_no, student_id, school_id, class_id, level, status, owner_id, owner_name,
+          guardian_informed, version, summary_ciphertext, summary_iv, summary_tag,
+          close_summary_ciphertext, close_summary_iv, close_summary_tag, key_version, created_at, updated_at)
+       VALUES ($1, 'ca2', 'YL-2026-0002', 's12', 'o-s1', $2, 'L2', 'closed', 't2', '周老师',
+               true, 4, $3, $4, $5, $6, $7, $8, 1, $9::timestamptz, $10::timestamptz)`,
+      [
+        tid, fixtures.CLASS_ID,
+        ca2SummaryEnc.ciphertext, ca2SummaryEnc.iv, ca2SummaryEnc.tag,
+        ca2CloseEnc.ciphertext, ca2CloseEnc.iv, ca2CloseEnc.tag,
+        ca2CreatedAt, ca2ClosedAt,
+      ],
+    );
+    const rf1CreatedAt = new Date(now - 12 * DAY).toISOString();
+    const rf1ExpiresAt = new Date(now - 5 * DAY).toISOString();
+    const rf1PkgEnc = encryptEnvelope(
+      'cases_referrals',
+      JSON.stringify({
+        reason: '建议睡眠门诊做非药物作息评估',
+        done_interventions: ['面谈辅导', '家庭沟通'],
+      }),
+      { tenantId: tid, table: 'app_runtime.case_referrals', recordId: 'rf1', subjectId: 's12', field: 'package' },
+    );
+    const rf1FbEnc = encryptEnvelope(
+      'cases_referrals',
+      JSON.stringify({
+        visited: true,
+        advice: '已完成睡眠卫生指导，建议学校维持日常关怀即可。',
+      }),
+      { tenantId: tid, table: 'app_runtime.case_referrals', recordId: 'rf1', subjectId: 's12', field: 'feedback' },
+    );
+    await client.query(
+      `INSERT INTO app_runtime.case_referrals
+         (tenant_id, id, case_id, case_no, student_id, level, institution_id, institution_name, status, version,
+          expires_at, package_ciphertext, package_iv, package_tag,
+          feedback_ciphertext, feedback_iv, feedback_tag, key_version, created_at, updated_at)
+       VALUES ($1, 'rf1', 'ca2', 'YL-2026-0002', 's12', 'L2', 'in1', '演示区妇幼保健院临床心理科', 'feedback_received', 3,
+               $2::timestamptz, $3, $4, $5, $6, $7, $8, 1, $9::timestamptz, $10::timestamptz)`,
+      [
+        tid, rf1ExpiresAt,
+        rf1PkgEnc.ciphertext, rf1PkgEnc.iv, rf1PkgEnc.tag,
+        rf1FbEnc.ciphertext, rf1FbEnc.iv, rf1FbEnc.tag,
+        rf1CreatedAt, ca2ClosedAt,
+      ],
+    );
+
     await client.query('COMMIT');
-    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则与督办）');
+    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办与个案转介）');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;
