@@ -18,7 +18,9 @@
     "smoke:portals": "npm run build:contracts && npm --prefix frontend/miniapp run test:transport && npm run build -w @yunling/backend && npm run smoke:portals -w @yunling/backend",
     "build": "npm run build:contracts && npm run build -w @yunling/backend && npm run build -w @yunling/web",
     "mock": "npm run build:contracts && npm run mock -w @yunling/contracts",
-    "accept": "npm run build:contracts && npm run accept -w @yunling/contracts"
+    "accept": "npm run build:contracts && npm run accept -w @yunling/contracts",
+    "verify:docker": "node scripts/verify-dockerfile-static.cjs",
+    "copyright:extract": "node scripts/export-copyright-source.cjs"
   },
   "engines": {
     "node": ">=22"

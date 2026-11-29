@@ -9,3 +9,5 @@ project.private.config.json
 .temp/
 # 演示素材不得入库（见《技术路径》19.11.1）
 demo-assets/
+# 软著导出大文本与临时构建验证产物不得入库（由 npm.cmd run copyright:extract 随时 100% 复现）
+artifacts/

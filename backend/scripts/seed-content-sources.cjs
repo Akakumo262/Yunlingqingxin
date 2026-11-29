@@ -1,9 +1,10 @@
 require('./load-env.cjs');
 const { Pool } = require('pg');
+const { buildPgPoolConfig, resolveMigrateDatabaseUrl } = require('./pg-ssl.cjs');
 
-const url = process.env.MIGRATE_DATABASE_URL || process.env.DATABASE_URL;
+const url = resolveMigrateDatabaseUrl();
 if (!url) {
-  console.error('缺少 MIGRATE_DATABASE_URL 或 DATABASE_URL');
+  console.error('缺少 MIGRATE_DATABASE_URL / DATABASE_MIGRATION_URL 或 DATABASE_URL');
   process.exit(1);
 }
 
@@ -13,7 +14,7 @@ const sources = [
   { name: '共青团中央', url: 'https://www.gqt.org.cn/', kind: 'official_site', terms: 'https://www.gqt.org.cn/xxgk/' },
 ];
 
-const pool = new Pool({ connectionString: url });
+const pool = new Pool(buildPgPoolConfig(url));
 (async () => {
   const client = await pool.connect();
   try {

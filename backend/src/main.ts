@@ -7,7 +7,10 @@ import { config } from './config';
 import { ProblemFilter } from './common/problem';
 
 async function bootstrap() {
-  const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter());
+  const app = await NestFactory.create<NestFastifyApplication>(
+    AppModule,
+    new FastifyAdapter({ trustProxy: config.trustProxy }),
+  );
   app.setGlobalPrefix(API_PREFIX);
   app.enableCors({
     origin: config.corsOrigins,
@@ -15,7 +18,7 @@ async function bootstrap() {
     exposedHeaders: [HeaderNames.requestId],
   });
   app.useGlobalFilters(new ProblemFilter());
-  await app.listen(config.port, '0.0.0.0');
-  console.log(`[api] http://localhost:${config.port}${API_PREFIX}  数据：${config.databaseUrl ? 'PostgreSQL' : '内存（重启清空）'}`);
+  await app.listen(config.port, config.host);
+  console.log(`[api] http://${config.host}:${config.port}${API_PREFIX}  数据：${config.databaseUrl ? 'PostgreSQL' : '内存（重启清空）'}`);
 }
 bootstrap();

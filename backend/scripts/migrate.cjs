@@ -4,9 +4,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { Pool } = require('pg');
 
-const url = process.env.MIGRATE_DATABASE_URL || process.env.DATABASE_URL;
+const { buildPgPoolConfig } = require('./pg-ssl.cjs');
+
+const url = process.env.MIGRATE_DATABASE_URL || process.env.DATABASE_MIGRATION_URL || process.env.DATABASE_URL;
+const appRole = process.env.YUNLING_APP_ROLE || 'yunling_app';
+if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(appRole)) {
+  console.error(`非法角色标识符 YUNLING_APP_ROLE=${appRole}`);
+  process.exit(1);
+}
 if (!url) {
-  console.error('缺少 MIGRATE_DATABASE_URL（建议使用数据库属主账号执行迁移）');
+  console.error('缺少 MIGRATE_DATABASE_URL / DATABASE_MIGRATION_URL（建议使用数据库属主账号执行迁移）');
   process.exit(1);
 }
 
@@ -16,7 +23,7 @@ const files = fs
   .filter((name) => /^\d{4}_.*\.sql$/.test(name))
   .sort();
 
-const pool = new Pool({ connectionString: url });
+const pool = new Pool(buildPgPoolConfig(url));
 
 (async () => {
   const client = await pool.connect();
@@ -29,7 +36,7 @@ const pool = new Pool({ connectionString: url });
         applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
       )
     `);
-    await client.query(`REVOKE ALL ON app_runtime.schema_migrations FROM yunling_app`).catch(() => undefined);
+    await client.query(`REVOKE ALL ON app_runtime.schema_migrations FROM "${appRole}"`).catch(() => undefined);
 
     const appliedRes = await client.query(`SELECT filename, checksum FROM app_runtime.schema_migrations`);
     const applied = new Map(appliedRes.rows.map((r) => [r.filename, r.checksum]));

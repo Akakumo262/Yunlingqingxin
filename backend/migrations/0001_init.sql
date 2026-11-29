@@ -2,8 +2,21 @@
 -- G0 核心表。约定见《技术路径》6.2：text 主键、timestamptz、tenant_id NOT NULL、枚举用 CHECK、
 -- 敏感文本存 *_enc bytea（应用层信封加密）。枚举取值与 contracts/src/enums.ts 保持一致。
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
+-- pgcrypto / pg_trgm 在 PostgreSQL 16 均为 trusted 扩展；若云托管使用受限 schema 属主（无 public CREATE）且控制台未预装，
+-- 允许降级跳过（本库 UUID 默认值统一使用 PG16 内建 pg_catalog.gen_random_uuid()，应用层加密使用 Node AES-256-GCM）。
+DO $$ BEGIN
+  CREATE EXTENSION IF NOT EXISTS pgcrypto;
+EXCEPTION
+  WHEN insufficient_privilege OR undefined_file THEN
+    RAISE NOTICE 'skipping pgcrypto extension creation under restricted cloud role (%)', SQLERRM;
+END $$;
+
+DO $$ BEGIN
+  CREATE EXTENSION IF NOT EXISTS pg_trgm;
+EXCEPTION
+  WHEN insufficient_privilege OR undefined_file THEN
+    RAISE NOTICE 'skipping pg_trgm extension creation under restricted cloud role (%)', SQLERRM;
+END $$;
 
 -- 兼容早期 bef6fc0 之前在本地手工执行过的旧版 UUID 草案空表（严格保留 cnt.content_source / cnt.content_discovery）
 DO $$ BEGIN
@@ -317,6 +330,16 @@ GRANT USAGE ON SCHEMA iam, org, asm, rsk, col, cnt, com, ai, aud TO yunling_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA iam, org, asm, rsk, col, cnt, com, ai TO yunling_app;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON iam.tenant FROM yunling_app;
 GRANT SELECT ON iam.tenant TO yunling_app;
+DO $$ BEGIN
+  IF to_regclass('cnt.content_source') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON cnt.content_source FROM yunling_app;
+    GRANT SELECT ON cnt.content_source TO yunling_app;
+  END IF;
+  IF to_regclass('cnt.content_discovery') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON cnt.content_discovery FROM yunling_app;
+    GRANT SELECT ON cnt.content_discovery TO yunling_app;
+  END IF;
+END $$;
 GRANT SELECT, INSERT ON aud.audit_event TO yunling_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON aud.audit_event FROM yunling_app;
 REVOKE ALL ON aud.audit_event_default FROM yunling_app;
