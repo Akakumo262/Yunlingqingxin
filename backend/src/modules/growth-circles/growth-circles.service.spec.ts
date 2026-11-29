@@ -77,10 +77,103 @@ test('growth circles enforce visibility 404 isolation, banned/crisis guards, dua
   const cr1Pending = await h.service.handle(
     'postCreate',
     { params: { id: 'cr1' }, query: {}, body: { content: '本班墙测试发言' } },
-    'student02',
+    'student01',
   );
   assert.equal(cr1Pending.status, 201);
+  assert.equal((cr1Pending.body as any).status, 'pending_review');
   const cr1PostId = (cr1Pending.body as any).id;
+
+  // [S1 防回归] 班级圈通知仅限 { classId: 'c1' } 的班主任 t1，严禁扩散给其他班/其他校班主任 t5
+  const t1NoticesAfterCr1 = await h.notifications.list({ tenantId: 'tenant-demo' }, 't1');
+  const t5NoticesAfterCr1 = await h.notifications.list({ tenantId: 'tenant-demo' }, 't5');
+  assert.ok(t1NoticesAfterCr1.items.some((n) => n.title === '有一条新帖等你看过'));
+  assert.equal(t5NoticesAfterCr1.items.length, 0, '班级圈新帖待审通知严禁泄露给其他学校/班级班主任');
+
+  // [S4 防回归] 跨校心理教师 psy02（o-s2）对 cr1（c1 -> o-s1）的 postList/postCreate/moderationQueue/postModerate 全返 403 + deny 审计
+  const psy02PostListDeny = await h.service.handle(
+    'postList',
+    { params: { id: 'cr1' }, query: {}, requestId: 'req-psy02-postlist-deny' },
+    'psy02',
+  );
+  assert.equal(psy02PostListDeny.status, 403);
+  const psy02PostCreateDeny = await h.service.handle(
+    'postCreate',
+    { params: { id: 'cr1' }, query: {}, body: { content: '跨校心理老师发帖测试' }, requestId: 'req-psy02-postcreate-deny' },
+    'psy02',
+  );
+  assert.equal(psy02PostCreateDeny.status, 403);
+  const psy02QueueDeny = await h.service.handle(
+    'moderationQueue',
+    { params: {}, query: {}, requestId: 'req-psy02-modqueue-deny' },
+    'psy02',
+  );
+  assert.equal(psy02QueueDeny.status, 403);
+  const psy02ModerateDeny = await h.service.handle(
+    'postModerate',
+    { params: { id: cr1PostId }, query: {}, body: { action: 'approve' }, requestId: 'req-psy02-moderate-deny' },
+    'psy02',
+  );
+  assert.equal(psy02ModerateDeny.status, 403);
+
+  // [S4 防回归] 对评论二次回复（parent_id: 'p1r1'）必须返 404 NOT_FOUND
+  const nestedReply404 = await h.service.handle(
+    'postCreate',
+    { params: { id: 'cr1' }, query: {}, body: { content: '尝试对评论进行二次回复', parent_id: 'p1r1' } },
+    'student01',
+  );
+  assert.equal(nestedReply404.status, 404);
+  assert.equal((nestedReply404.body as any).code, 'NOT_FOUND');
+
+  // [S2 防回归] 心理教师缺失 school_id 改为 Fail-Closed；且通过 directory_orgs 父链（c2 -> o-s2）支持空学生班级圈访问
+  assert.equal(await h.directory.resolveClassSchoolId({ tenantId: 'tenant-demo' }, 'c1'), 'o-s1');
+  assert.equal(await h.directory.resolveClassSchoolId({ tenantId: 'tenant-demo' }, 'c2'), 'o-s2');
+  const canAccessFn = (h.service as any).canAccessCircle.bind(h.service);
+  assert.equal(
+    await canAccessFn(
+      { tenantId: 'tenant-demo', userId: 'psy-no-school' },
+      {
+        tenant_id: 'tenant-demo',
+        id: 'psy-no-school',
+        account: 'psy_noschool',
+        name: '无校心理老师',
+        roles: ['psychologist'],
+        purposes: ['PUR-01', 'PUR-02'],
+        school_id: null,
+        status: 'active',
+      },
+      { type: 'class', class_id: 'c1' },
+    ),
+    false,
+    '心理教师缺失 school_id 访问班级圈必须 Fail-Closed 返回 false',
+  );
+  const psy02User = await h.directory.findUserByAccount({ tenantId: 'tenant-demo' }, 'psy02');
+  const psy01User = await h.directory.findUserByAccount({ tenantId: 'tenant-demo' }, 'psy01');
+  assert.equal(
+    await canAccessFn({ tenantId: 'tenant-demo', userId: 't6' }, psy02User, { type: 'class', class_id: 'c2' }),
+    true,
+    '本校心理教师应经 directory_orgs 父链访问本校空学生班级 c2',
+  );
+  assert.equal(
+    await canAccessFn({ tenantId: 'tenant-demo', userId: 't2' }, psy01User, { type: 'class', class_id: 'c2' }),
+    false,
+    '跨校心理教师不得访问 c2 班级圈',
+  );
+
+  // [S1 防回归] 查无班主任的学校（如 o-s4 演示乡镇中学）严禁回退广播给全租户其他学校班主任
+  const resolveHtFn = (h.service as any).resolveHeadTeacherIdsForPost.bind(h.service);
+  const os4Targets = await resolveHtFn(
+    { tenantId: 'tenant-demo' },
+    { type: 'topic', class_id: null },
+    's-os4-1',
+    'o-s4',
+  );
+  assert.deepEqual(os4Targets, [], 'o-s4 无班主任时必须返回空数组，严禁回退全租户广播');
+  const os1TopicTargets = await resolveHtFn(
+    { tenantId: 'tenant-demo' },
+    { type: 'topic', class_id: null },
+    's17',
+  );
+  assert.deepEqual(os1TopicTargets, ['t1'], '非班级圈举报/待审应严格限定帖子作者所在学校 o-s1 的班主任');
   assert.equal(
     ((await h.service.handle('moderationQueue', { params: {}, query: {} }, 'teacher02')).body as any).items.some(
       (i: any) => i.post.id === cr1PostId,
@@ -106,8 +199,13 @@ test('growth circles enforce visibility 404 isolation, banned/crisis guards, dua
   assert.equal((noConsentPost.body as any).code, 'CONSENT_REQUIRED');
   h.setCommunityConsent(true);
 
-  // 2) 联系方式与外链拦截（422 VALIDATION_FAILED）
-  for (const bannedText of ['加我微信 13800000000', '点这个链接 https://example.com 领资料']) {
+  // 2) 联系方式（含带连字符手机号 138-0000-0000 与 +86 前缀）与外链拦截（422 VALIDATION_FAILED）
+  for (const bannedText of [
+    '加我微信 13800000000',
+    '电话联系 138-0000-0000',
+    '电话+8613800000000',
+    '点这个链接 https://example.com 领资料',
+  ]) {
     const bad = await h.service.handle(
       'postCreate',
       { params: { id: 'cr2' }, query: {}, body: { content: bannedText } },
@@ -131,6 +229,16 @@ test('growth circles enforce visibility 404 isolation, banned/crisis guards, dua
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].studentId, 's1');
   assert.equal(alerts[0].level, 'L3');
+  // [S3 防回归] 新用户前 3 帖同时命中危机词时，审核队列原因优先记为 'keyword' 而非 'new_user'
+  const preApproveQueue = (await h.service.handle('moderationQueue', { params: {}, query: {} }, 'ops01')).body as any;
+  assert.ok(
+    preApproveQueue.items.some((item: any) => item.post.id === createdPost.id && item.why === 'keyword'),
+    '新用户前 3 帖命中危机词时 moderation_why 必须优先记为 keyword',
+  );
+  assert.ok(
+    preApproveQueue.items.some((item: any) => item.post.id === cr1PostId && item.why === 'new_user'),
+    '普通新用户首帖保持 moderation_why = new_user',
+  );
   const rawCreated = JSON.stringify(createdPost);
   assert.ok(!rawCreated.includes(fixtures.SCHOOL_NAME));
   assert.ok(!rawCreated.includes(fixtures.CLASS_NAME));
@@ -318,10 +426,21 @@ test('growth circles enforce visibility 404 isolation, banned/crisis guards, dua
   const otherCircles = await h.repo.listCirclesWithStats({ tenantId: 'tenant-other' });
   assert.equal(otherCircles.length, 0);
 
-  // 9) 审计日志包含 deny 与 allow
-  const auditPage = await h.audit.listPersistent({ tenantId: 'tenant-demo' }, { limit: 50 });
+  // 9) 审计日志包含 deny（含跨校 psy02 四项 403 deny）与 allow
+  const auditPage = await h.audit.listPersistent({ tenantId: 'tenant-demo' }, { limit: 100 });
   assert.ok(auditPage.items.some((e) => e.request_id === 'req-m-deny-student01' && e.result === 'deny'));
   assert.ok(auditPage.items.some((e) => e.request_id === 'req-m-deny-psy01' && e.result === 'deny'));
+  for (const reqId of [
+    'req-psy02-postlist-deny',
+    'req-psy02-postcreate-deny',
+    'req-psy02-modqueue-deny',
+    'req-psy02-moderate-deny',
+  ]) {
+    assert.ok(
+      auditPage.items.some((e) => e.request_id === reqId && e.actor_id === 't6' && e.result === 'deny'),
+      `跨校 psy02 越权请求 ${reqId} 必须记录 deny 审计`,
+    );
+  }
   assert.ok(auditPage.items.some((e) => e.action === 'POST /posts/:id/moderate' && e.result === 'allow'));
 });
 
@@ -375,6 +494,7 @@ test('PostgreSQL E2E: growth circles 7 routes enforce moderation optimistic lock
     const stu2Token = await devLogin('student02');
     const teacherToken = await devLogin('teacher01');
     const psyToken = await devLogin('psy01');
+    const psy2Token = await devLogin('psy02');
     const opsToken = await devLogin('ops01');
     const auditToken = await devLogin('audit01');
 
@@ -423,12 +543,40 @@ test('PostgreSQL E2E: growth circles 7 routes enforce moderation optimistic lock
       404,
     );
 
-    // 2) 非审核角色（psy01）访问 moderationQueue / postModerate 返 403 + deny 审计
+    // 2) 非审核角色（psy01）与跨校心理老师（psy02）访问 cr1 / moderationQueue / postModerate 返 403 + deny 审计；二次回复 p1r1 -> 404；连字符手机号 -> 422
     assert.equal((await callHttp('GET', '/moderation/posts', { token: psyToken })).status, 403);
     assert.equal(
       (await callHttp('POST', `/posts/${createdPostId}/moderate`, { token: psyToken, body: { action: 'approve' } }))
         .status,
       403,
+    );
+    assert.equal((await callHttp('GET', '/circles/cr1/posts', { token: psy2Token })).status, 403);
+    assert.equal(
+      (await callHttp('POST', '/circles/cr1/posts', { token: psy2Token, body: { content: '跨校发帖拦截' } })).status,
+      403,
+    );
+    assert.equal((await callHttp('GET', '/moderation/posts', { token: psy2Token })).status, 403);
+    assert.equal(
+      (await callHttp('POST', '/posts/p1/moderate', { token: psy2Token, body: { action: 'remove' } })).status,
+      403,
+    );
+    assert.equal(
+      (
+        await callHttp('POST', '/circles/cr1/posts', {
+          token: stuToken,
+          body: { content: '真库二次回复拦截', parent_id: 'p1r1' },
+        })
+      ).status,
+      404,
+    );
+    assert.equal(
+      (
+        await callHttp('POST', '/circles/cr2/posts', {
+          token: stuToken,
+          body: { content: '真库连字符手机号拦截 138-0000-0000' },
+        })
+      ).status,
+      422,
     );
 
     // 3) 畸形 If-Match 返 422；审核通过（version 1 -> 2）；旧版本 409 CONFLICT
@@ -514,8 +662,8 @@ test('PostgreSQL E2E: growth circles 7 routes enforce moderation optimistic lock
       (err: any) => err?.code === '42501',
     );
 
-    // 6) 审计链记录了 psy01 的 deny 与 ops01/teacher01 的 allow
-    const auditRes = await callHttp('GET', '/audit/events?limit=80', { token: auditToken, purpose: 'PUR-05' });
+    // 6) 审计链记录了 psy01 与跨校 psy02（t6）的 deny 及 ops01/teacher01 的 allow
+    const auditRes = await callHttp('GET', '/audit/events?limit=100', { token: auditToken, purpose: 'PUR-05' });
     assert.equal(auditRes.status, 200);
     const evs = auditRes.body.items as any[];
     assert.ok(
@@ -527,6 +675,17 @@ test('PostgreSQL E2E: growth circles 7 routes enforce moderation optimistic lock
           e.result === 'deny',
       ),
     );
+    for (const expectedAction of [
+      'GET /circles/:id/posts',
+      'POST /circles/:id/posts',
+      'GET /moderation/posts',
+      'POST /posts/:id/moderate',
+    ]) {
+      assert.ok(
+        evs.some((e) => e.action === expectedAction && e.actor_id === 't6' && e.result === 'deny'),
+        `真库审计链应记录跨校 psy02 (t6) 对 ${expectedAction} 的 deny 事件`,
+      );
+    }
     assert.ok(
       evs.some(
         (e) =>
@@ -582,25 +741,41 @@ test('PostgreSQL E2E: growth circles 7 routes enforce moderation optimistic lock
       }
     }
   } finally {
-    if (createdPostId) {
-      await ownerPool
-        .query(
-          `SELECT set_config('app.tenant_id', 'tenant-demo', false);
-           DELETE FROM app_runtime.circle_post_likes WHERE tenant_id = 'tenant-demo' AND post_id = $1;
-           DELETE FROM app_runtime.circle_post_reports WHERE tenant_id = 'tenant-demo' AND post_id = $1;
-           DELETE FROM app_runtime.circle_moderation_logs WHERE tenant_id = 'tenant-demo' AND post_id = $1;
-           DELETE FROM app_runtime.circle_posts WHERE tenant_id = 'tenant-demo' AND id = $1;
-           DELETE FROM app_runtime.notifications WHERE tenant_id = 'tenant-demo' AND kind = 'circle' AND id NOT LIKE 'n-seed-%';`,
-          [createdPostId],
-        )
-        .catch(() => undefined);
+    const cleanClient = await ownerPool.connect().catch(() => null);
+    if (cleanClient) {
+      try {
+        await cleanClient.query('BEGIN');
+        await cleanClient.query(`SELECT set_config('app.tenant_id', 'tenant-demo', true)`);
+        if (createdPostId) {
+          await cleanClient.query(
+            `DELETE FROM app_runtime.circle_post_likes WHERE tenant_id = 'tenant-demo' AND post_id = $1`,
+            [createdPostId],
+          );
+          await cleanClient.query(
+            `DELETE FROM app_runtime.circle_post_reports WHERE tenant_id = 'tenant-demo' AND post_id = $1`,
+            [createdPostId],
+          );
+          await cleanClient.query(
+            `DELETE FROM app_runtime.circle_moderation_logs WHERE tenant_id = 'tenant-demo' AND post_id = $1`,
+            [createdPostId],
+          );
+          await cleanClient.query(
+            `DELETE FROM app_runtime.circle_posts WHERE tenant_id = 'tenant-demo' AND id = $1`,
+            [createdPostId],
+          );
+          await cleanClient.query(
+            `DELETE FROM app_runtime.notifications WHERE tenant_id = 'tenant-demo' AND kind = 'circle' AND id NOT LIKE 'n-seed-%'`,
+          );
+        }
+        await cleanClient.query(`SELECT set_config('app.tenant_id', $1, true)`, [tempTenant]);
+        await cleanClient.query(`DELETE FROM iam.tenant WHERE id = $1`, [tempTenant]);
+        await cleanClient.query('COMMIT');
+      } catch {
+        await cleanClient.query('ROLLBACK').catch(() => undefined);
+      } finally {
+        cleanClient.release();
+      }
     }
-    await ownerPool
-      .query(
-        `SELECT set_config('app.tenant_id', '${tempTenant}', false);
-         DELETE FROM iam.tenant WHERE id = '${tempTenant}';`,
-      )
-      .catch(() => undefined);
     await app.close();
     await appPool.end();
     await ownerPool.end();

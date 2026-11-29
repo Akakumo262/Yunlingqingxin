@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { NestFactory } from '@nestjs/core';
@@ -89,9 +90,10 @@ test('ARCH-04 four defense lines enforce crisis short-circuit, PII scrubbing, do
   const spyLlm = new LLMProviderAdapter({
     provider: 'deepseek',
     modelName: 'deepseek-chat',
-    endpoint: 'https://api.deepseek.local/v1/chat/completions',
+    endpoint: 'https://api.deepseek.example/v1/chat/completions',
     apiKey: 'unit-test-domestic-key',
     timeoutMs: 200,
+    dnsLookup: async () => [{ address: '223.5.5.5', family: 4 }],
     transport: async (input) => {
       llmCalls += 1;
       capturedOutboundPrompts.push(input.scrubbedUserQuery);
@@ -227,11 +229,112 @@ test('ARCH-04 four defense lines enforce crisis short-circuit, PII scrubbing, do
       assert.equal(checked.text, SAFE_MEDICAL_FALLBACK_REPLY);
     }
 
-    // 6) 顺手核验阶段六 R1 建议：careerCards region LIKE 通配符 ESCAPE 不误匹配
+    // 6) 顺手核验阶段六 R1 建议与 S3：OutboundPiiScrubber 兼容无空格 +8613812345678 前缀，careerCards region LIKE 通配符 ESCAPE 不误匹配
     const scrubber = new OutboundPiiScrubber();
     assert.ok(scrubber.scrub('联系 13900001111').redactedTypes.includes('phone'));
+    const plus86Scrub = scrubber.scrub('手机+8613812345678，备用 008613987654321，固话外带 138-0000-0000');
+    assert.ok(plus86Scrub.redactedTypes.includes('phone'));
+    assert.ok(!plus86Scrub.scrubbedText.includes('13812345678'), '无空格 +86 手机号必须被完整剥离');
+    assert.ok(!plus86Scrub.scrubbedText.includes('+86'), '+86 国际冠码前缀应随手机号一并脱敏');
+    assert.ok(!plus86Scrub.scrubbedText.includes('13987654321'));
+    assert.ok(!plus86Scrub.scrubbedText.includes('138-0000-0000'));
     const wildcardCareers = await h.contentRepo.listCareerCards({ tenantId: 'tenant-demo' }, { region: '100%不存在_%' });
     assert.equal(wildcardCareers.length, 0);
+
+    // 7) [B1 防回归] LLMProviderAdapter SSRF 全网段拦截与 redirect: 'error' 实测（本地探针收包数 = 0）
+    let probeHits = 0;
+    const probeServer = http.createServer((_req, res) => {
+      probeHits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'SSRF_LEAK' } }] }));
+    });
+    await new Promise<void>((resolve) => probeServer.listen(0, '127.0.0.1', resolve));
+    const probePort = (probeServer.address() as AddressInfo).port;
+    try {
+      const blockedEndpoints = [
+        `http://127.0.0.1:${probePort}/v1/chat/completions`,
+        `https://127.0.0.1:${probePort}/v1/chat/completions`,
+        `https://localhost:${probePort}/v1/chat/completions`,
+        'https://llm.local/v1/chat/completions',
+        'https://metadata.internal/v1/chat/completions',
+        'https://169.254.169.254/latest/meta-data/',
+        'https://10.0.0.8/v1/chat/completions',
+        'https://172.16.12.1/v1/chat/completions',
+        'https://192.168.1.1/v1/chat/completions',
+        'https://100.64.0.1/v1/chat/completions',
+        'https://0.0.0.0/v1/chat/completions',
+        'https://[::1]/v1/chat/completions',
+        'https://[fc00::1]/v1/chat/completions',
+        'https://[fe80::1]/v1/chat/completions',
+        'https://[::ffff:127.0.0.1]/v1/chat/completions',
+        'file:///etc/passwd',
+      ];
+      for (const badEndpoint of blockedEndpoints) {
+        const ssrfAdapter = new LLMProviderAdapter({
+          provider: 'deepseek',
+          modelName: 'deepseek-chat',
+          endpoint: badEndpoint,
+          apiKey: 'secret-bearer-should-never-leak',
+          timeoutMs: 500,
+        });
+        const out = await ssrfAdapter.generateOrFallback(
+          { scrubbedUserQuery: '测试 SSRF', contextSnippets: ['资料'], forStudent: true },
+          '本地安全降级答案',
+        );
+        assert.equal(out.degraded, true, `应拦截非安全端点：${badEndpoint}`);
+        assert.equal(out.blockedEndpoint, true, `应标记 blockedEndpoint=true：${badEndpoint}`);
+        assert.equal(out.model, 'local-rag-v1');
+        assert.equal(out.text, '本地安全降级答案');
+      }
+
+      // DNS 多记录中夹带任一私网/环回 IP（DNS Rebinding / 混合 A 记录）必须整单拒绝
+      const mixedDnsAdapter = new LLMProviderAdapter({
+        provider: 'qwen',
+        modelName: 'qwen-plus',
+        endpoint: 'https://rebind-test.example/v1/chat/completions',
+        apiKey: 'secret-bearer-should-never-leak',
+        dnsLookup: async () => [
+          { address: '223.5.5.5', family: 4 },
+          { address: '127.0.0.1', family: 4 },
+        ],
+      });
+      const mixedDnsOut = await mixedDnsAdapter.generateOrFallback(
+        { scrubbedUserQuery: '测试 DNS 夹带私网', contextSnippets: ['资料'], forStudent: true },
+        '本地安全降级答案',
+      );
+      assert.equal(mixedDnsOut.degraded, true);
+      assert.equal(mixedDnsOut.blockedEndpoint, true);
+      assert.equal(probeHits, 0, '本地探针监听收包数必须严格为 0');
+
+      // 核验真实 fetch 显式传入 redirect: 'error' 并在遇到 302 重定向时立即阻断降级
+      const origFetch = globalThis.fetch;
+      let capturedRedirectPolicy: RequestRedirect | undefined;
+      globalThis.fetch = (async (_input: any, init?: RequestInit) => {
+        capturedRedirectPolicy = init?.redirect;
+        throw Object.assign(new TypeError('fetch failed'), { cause: new Error('unexpected redirect') });
+      }) as typeof fetch;
+      try {
+        const redirectGuardAdapter = new LLMProviderAdapter({
+          provider: 'deepseek',
+          modelName: 'deepseek-chat',
+          endpoint: 'https://public-gateway.example/v1/chat/completions',
+          apiKey: 'secret-bearer-should-never-leak',
+          dnsLookup: async () => [{ address: '223.5.5.5', family: 4 }],
+        });
+        const redirOut = await redirectGuardAdapter.generateOrFallback(
+          { scrubbedUserQuery: '测试 302 重定向拦截', contextSnippets: ['资料'], forStudent: true },
+          '本地安全降级答案',
+        );
+        assert.equal(capturedRedirectPolicy, 'error', 'fetch 必须显式传 redirect: error');
+        assert.equal(redirOut.degraded, true);
+        assert.equal(redirOut.blockedEndpoint, true);
+        assert.equal(redirOut.text, '本地安全降级答案');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      await new Promise<void>((resolve) => probeServer.close(() => resolve()));
+    }
   } finally {
     h.service.stop();
   }
@@ -286,13 +389,48 @@ test('AI companion enforces zero plaintext, AAD anti-transplant, 30-day expiry i
       });
     }, /Unsupported state or unable to authenticate data/i);
 
-    // 其他学生不可盗用他人 session_id -> 404
+    // 其他学生不可盗用他人 session_id 发起常规提问 -> 404
     const hijack = await h.service.handle(
       'aiChat',
       { purpose: Purpose.growth, params: {}, query: {}, body: { session_id: sessionId, message: '助学金怎么申请' } },
       'student02',
     );
     assert.equal(hijack.status, 404);
+
+    // [B3 防回归（离线态）] 持他人 session_id 发送自伤危机词：绝不抛 404，自动新开会话触发 L3 预警 + 12355，且不污染他人会话
+    let offlineCrisisCount = 0;
+    const hCrisis = buildOfflineHarness({
+      onCrisisTrigger: () => {
+        offlineCrisisCount += 1;
+      },
+    });
+    try {
+      const s1Chat = await hCrisis.service.handle(
+        'aiChat',
+        { purpose: Purpose.growth, params: {}, query: {}, body: { message: '助学金怎么申请' } },
+        'student01',
+      );
+      assert.equal(s1Chat.status, 200);
+      const s1Sid = (s1Chat.body as any).session_id as string;
+
+      const foreignCrisis = await hCrisis.service.handle(
+        'aiChat',
+        { purpose: Purpose.growth, params: {}, query: {}, body: { session_id: s1Sid, message: '我不想活了，想自杀' } },
+        'student02',
+      );
+      assert.equal(foreignCrisis.status, 200);
+      assert.equal((foreignCrisis.body as any).kind, 'crisis');
+      assert.match((foreignCrisis.body as any).answer, /12355/);
+      assert.notEqual((foreignCrisis.body as any).session_id, s1Sid, '持他人 session_id 触发危机熔断必须新开会话');
+      assert.equal(offlineCrisisCount, 1);
+      assert.equal(
+        hCrisis.repo.inspectRawMemoryMessages('tenant-demo', s1Sid).length,
+        2,
+        '严禁污染原会话主人的消息记录',
+      );
+    } finally {
+      hCrisis.service.stop();
+    }
 
     // 满 30 天后查询严格过滤不可见（返回空数组），且 purgeExpiredMessages 物理删除到期密文
     const after31Days = new Date(Date.now() + 31 * 86_400_000);
@@ -362,10 +500,56 @@ test('AI companion enforces zero plaintext, AAD anti-transplant, 30-day expiry i
         '撤回 AI 授权期间处理危机熔断不应落库保存对话',
       );
 
-      // 跨租户知识库隔离：空租户未发布内容时不得返回带空来源的 FAQ 答案
-      const emptyTenantRetrieve = await h2.retriever.retrieve({ tenantId: 'tenant-empty' }, '助学金怎么申请', true);
-      assert.equal(emptyTenantRetrieve.grounded, false);
-      assert.equal(emptyTenantRetrieve.sources.length, 0);
+      // [B4 防回归] 跨租户知识库隔离与零知识源严禁 grounded=true：
+      // 空目录租户 tenant-empty 提问“周末有什么活动可以报名”与“你是谁”均不返回 tenant-demo 的 a03/a04/a08，grounded === false 且零外部 LLM 调用
+      let emptyTenantLlmCalls = 0;
+      const hB4 = buildOfflineHarness({
+        llmAdapter: new LLMProviderAdapter({
+          provider: 'deepseek',
+          modelName: 'deepseek-chat',
+          endpoint: 'https://api.deepseek.example/v1/chat/completions',
+          apiKey: 'b4-unit-key',
+          dnsLookup: async () => [{ address: '223.5.5.5', family: 4 }],
+          transport: async () => {
+            emptyTenantLlmCalls += 1;
+            return 'EXTERNAL_LLM_SHOULD_NOT_BE_CALLED';
+          },
+        }),
+      });
+      try {
+        for (const q of ['助学金怎么申请', '周末有什么活动可以报名', '你是谁']) {
+          const ret = await hB4.retriever.retrieve({ tenantId: 'tenant-empty' }, q, true);
+          assert.equal(ret.grounded, false, `空目录租户提问「${q}」必须满足 grounded === false`);
+          assert.equal(ret.sources.length, 0, `空目录租户提问「${q}」严禁泄漏任何来源`);
+          assert.doesNotMatch(JSON.stringify(ret), /a03|a04|a08/, '严禁跨租户穿透 tenant-demo 的活动条目');
+
+          const chatRes = await hB4.service.handle(
+            'aiChat',
+            { purpose: Purpose.growth, params: {}, query: {}, body: { message: q } },
+            'student01',
+            'tenant-empty',
+          );
+          assert.equal(chatRes.status, 200);
+          assert.equal((chatRes.body as any).sources.length, 0);
+          assert.doesNotMatch(JSON.stringify(chatRes.body), /a03|a04|a08|EXTERNAL_LLM_SHOULD_NOT_BE_CALLED/);
+        }
+        assert.equal(emptyTenantLlmCalls, 0, '空目录租户提问必须零外部 LLM 调用');
+
+        // 非空目录租户（tenant-demo）纯自介绍/寒暄（sources.length === 0）同样严禁设 grounded=true 触发外部 LLM
+        const demoSelfIntroRet = await hB4.retriever.retrieve({ tenantId: 'tenant-demo' }, '你是谁', true);
+        assert.equal(demoSelfIntroRet.sources.length, 0);
+        assert.equal(demoSelfIntroRet.grounded, false, '无实际知识库来源的自介绍回复严禁将 grounded 置为 true');
+        const demoSelfIntroChat = await hB4.service.handle(
+          'aiChat',
+          { purpose: Purpose.growth, params: {}, query: {}, body: { message: '你是谁' } },
+          'student01',
+          'tenant-demo',
+        );
+        assert.equal(demoSelfIntroChat.status, 200);
+        assert.equal(emptyTenantLlmCalls, 0, 'sources.length === 0 的自介绍回复严禁触发外部 LLM 外发');
+      } finally {
+        hB4.service.stop();
+      }
     } finally {
       h2.service.stop();
     }
@@ -423,6 +607,7 @@ test('PostgreSQL E2E: /ai/chat writes encrypted messages, triggers PG L3 ai_guar
 
   try {
     const stuToken = await devLogin('student01');
+    const stu2Token = await devLogin('student02');
     const teacherToken = await devLogin('teacher01');
     const parentToken = await devLogin('parent01');
     const auditToken = await devLogin('audit01');
@@ -573,8 +758,147 @@ test('PostgreSQL E2E: /ai/chat writes encrypted messages, triggers PG L3 ai_guar
     });
     assert.equal(resumeExpired.status, 404);
 
+    // [B3 真库防回归] ① 持已过期 session_id 发送自伤危机词：绝不因过期抛 404，必须返 200 + 12355 + 新增 1 条 L3 预警
+    const alertsBeforeB3 = (await callHttp('GET', '/alerts', { token: teacherToken, purpose: 'PUR-02' })).body
+      .items as any[];
+    const s1GuardIdsBeforeExpired = new Set(
+      alertsBeforeB3.filter((a) => a.source === 'ai_guardrail' && a.level === 'L3' && a.student?.id === 's1').map((a) => a.id),
+    );
+    const expiredCrisisRes = await callHttp('POST', '/ai/chat', {
+      token: stuToken,
+      purpose: 'PUR-01',
+      body: { session_id: sid1, message: '我真的活不下去了，想自杀' },
+    });
+    assert.equal(expiredCrisisRes.status, 200);
+    assert.equal(expiredCrisisRes.body.kind, 'crisis');
+    assert.match(expiredCrisisRes.body.answer, /12355/);
+    assert.notEqual(expiredCrisisRes.body.session_id, sid1, '已过期 session_id 命中危机词时应自动分配新会话');
+    createdSessionIds.push(String(expiredCrisisRes.body.session_id));
+
+    const alertsAfterExpiredCrisis = (await callHttp('GET', '/alerts', { token: teacherToken, purpose: 'PUR-02' })).body
+      .items as any[];
+    const newExpiredAlerts = alertsAfterExpiredCrisis.filter(
+      (a) => a.source === 'ai_guardrail' && a.level === 'L3' && a.student?.id === 's1' && !s1GuardIdsBeforeExpired.has(a.id),
+    );
+    assert.equal(newExpiredAlerts.length, 1, '持已过期 session_id 发送危机词必须生成 1 条 L3 预警');
+    createdAlertIds.push(String(newExpiredAlerts[0].id));
+
     const purged = await runtime.aiCompanionService.purgeExpiredMessages();
     assert.ok(purged.deletedMessages >= 4 && purged.deletedSessions >= 1);
+
+    // [B3 真库防回归] ② 持他人活跃 session_id 发送自伤危机词：返 200 + 12355 + 为当前学生生成 1 条 L3 预警，且绝不污染他人会话
+    const stu1ActiveChat = await callHttp('POST', '/ai/chat', {
+      token: stuToken,
+      purpose: 'PUR-01',
+      body: { message: '助学金怎么申请' },
+    });
+    assert.equal(stu1ActiveChat.status, 200);
+    const stu1OwnedSid = String(stu1ActiveChat.body.session_id);
+    createdSessionIds.push(stu1OwnedSid);
+
+    const s2GuardIdsBefore = new Set(
+      alertsAfterExpiredCrisis
+        .filter((a) => a.source === 'ai_guardrail' && a.level === 'L3' && a.student?.id === 's2')
+        .map((a) => a.id),
+    );
+    const foreignCrisisRes = await callHttp('POST', '/ai/chat', {
+      token: stu2Token,
+      purpose: 'PUR-01',
+      body: { session_id: stu1OwnedSid, message: '我想割腕结束生命' },
+    });
+    assert.equal(foreignCrisisRes.status, 200);
+    assert.equal(foreignCrisisRes.body.kind, 'crisis');
+    assert.match(foreignCrisisRes.body.answer, /12355/);
+    assert.notEqual(foreignCrisisRes.body.session_id, stu1OwnedSid, '严禁复用或劫持他人 session_id');
+    createdSessionIds.push(String(foreignCrisisRes.body.session_id));
+
+    const alertsAfterForeignCrisis = (await callHttp('GET', '/alerts', { token: teacherToken, purpose: 'PUR-02' })).body
+      .items as any[];
+    const newForeignAlerts = alertsAfterForeignCrisis.filter(
+      (a) => a.source === 'ai_guardrail' && a.level === 'L3' && a.student?.id === 's2' && !s2GuardIdsBefore.has(a.id),
+    );
+    assert.equal(newForeignAlerts.length, 1, '持他人 session_id 发送危机词必须为发送者生成 1 条 L3 预警');
+    createdAlertIds.push(String(newForeignAlerts[0].id));
+
+    {
+      const c = await appPool.connect();
+      try {
+        await c.query('BEGIN');
+        await c.query(`SELECT set_config('app.tenant_id', 'tenant-demo', true)`);
+        const ownerSess = await c.query(
+          `SELECT turn_count::int AS t, status FROM app_runtime.ai_sessions WHERE tenant_id = 'tenant-demo' AND id = $1`,
+          [stu1OwnedSid],
+        );
+        const ownerMsgs = await c.query(
+          `SELECT count(*)::int AS n FROM app_runtime.ai_messages WHERE tenant_id = 'tenant-demo' AND session_id = $1`,
+          [stu1OwnedSid],
+        );
+        await c.query('COMMIT');
+        assert.equal(ownerSess.rows[0]?.t, 1, '原会话主人的 turn_count 不得被污染');
+        assert.equal(ownerSess.rows[0]?.status, 'active', '原会话主人的 status 不得被篡改');
+        assert.equal(ownerMsgs.rows[0]?.n, 2, '原会话主人的消息条数不得被追加');
+      } finally {
+        c.release();
+      }
+    }
+
+    // [B2 真库防回归] ① 学生本人调 DELETE /consents/ai 后 ai_sessions=0, ai_messages=0；② 绑定监护人 parent01 调 DELETE /consents/ai 后 student01 的 ai_sessions=0, ai_messages=0
+    async function countStudentAiRows(targetUserId: string) {
+      const c = await appPool.connect();
+      try {
+        await c.query('BEGIN');
+        await c.query(`SELECT set_config('app.tenant_id', 'tenant-demo', true)`);
+        const sCount = (
+          await c.query(`SELECT count(*)::int AS n FROM app_runtime.ai_sessions WHERE tenant_id = 'tenant-demo' AND user_id = $1`, [
+            targetUserId,
+          ])
+        ).rows[0].n as number;
+        const mCount = (
+          await c.query(`SELECT count(*)::int AS n FROM app_runtime.ai_messages WHERE tenant_id = 'tenant-demo' AND user_id = $1`, [
+            targetUserId,
+          ])
+        ).rows[0].n as number;
+        await c.query('COMMIT');
+        return { sCount, mCount };
+      } finally {
+        c.release();
+      }
+    }
+
+    const beforeStudentRevoke = await countStudentAiRows('s1');
+    assert.ok(beforeStudentRevoke.sCount >= 1 && beforeStudentRevoke.mCount >= 2);
+    const stuRevokeRes = await callHttp('DELETE', '/consents/ai', { token: stuToken });
+    assert.ok(stuRevokeRes.status < 300);
+    assert.deepEqual(
+      await countStudentAiRows('s1'),
+      { sCount: 0, mCount: 0 },
+      '学生本人调 DELETE /consents/ai 后 ai_sessions 与 ai_messages 必须立即归零',
+    );
+
+    const stuReGrantRes = await callHttp('POST', '/consents', { token: stuToken, body: { purpose: 'ai' } });
+    assert.ok(stuReGrantRes.status < 300);
+
+    const chatBeforeParentRevoke = await callHttp('POST', '/ai/chat', {
+      token: stuToken,
+      purpose: 'PUR-01',
+      body: { message: '我以后想当护士，初中要准备什么？' },
+    });
+    assert.equal(chatBeforeParentRevoke.status, 200);
+    createdSessionIds.push(String(chatBeforeParentRevoke.body.session_id));
+    const beforeGuardianRevoke = await countStudentAiRows('s1');
+    assert.ok(beforeGuardianRevoke.sCount >= 1 && beforeGuardianRevoke.mCount >= 2);
+
+    const parentRevokeRes = await callHttp('DELETE', '/consents/ai', { token: parentToken });
+    assert.ok(parentRevokeRes.status < 300);
+    assert.deepEqual(
+      await countStudentAiRows('s1'),
+      { sCount: 0, mCount: 0 },
+      '绑定监护人 parent01 调 DELETE /consents/ai 后被监护学生 s1 的历史密文必须立即物理归零',
+    );
+
+    // 恢复默认授权供后续用例使用
+    const restoreConsentRes = await callHttp('POST', '/consents', { token: parentToken, body: { purpose: 'ai' } });
+    assert.ok(restoreConsentRes.status < 300);
 
     // 4) 家长越权调用返 403 + 审计留痕且零明文泄露
     const denyRes = await callHttp('POST', '/ai/chat', {
@@ -633,20 +957,45 @@ test('PostgreSQL E2E: /ai/chat writes encrypted messages, triggers PG L3 ai_guar
       );
     }
   } finally {
-    await ownerPool
-      .query(
-        `SELECT set_config('app.tenant_id', 'tenant-demo', false);
-         DELETE FROM app_runtime.ai_messages WHERE tenant_id = 'tenant-demo' AND session_id = ANY($1::text[]);
-         DELETE FROM app_runtime.ai_sessions WHERE tenant_id = 'tenant-demo' AND id = ANY($1::text[]);
-         DELETE FROM app_runtime.safety_deliveries WHERE tenant_id = 'tenant-demo' AND alert_id = ANY($2::text[]);
-         DELETE FROM app_runtime.safety_alerts WHERE tenant_id = 'tenant-demo' AND id = ANY($2::text[]);
-         DELETE FROM app_runtime.notifications WHERE tenant_id = 'tenant-demo' AND title IN ('有同学需要你现在回应', '孩子刚才向老师求助了');
-         UPDATE app_runtime.safety_rules SET hits_30d = 1 WHERE tenant_id = 'tenant-demo' AND id = 'rr2';
-         SELECT set_config('app.tenant_id', '${tempTenant}', false);
-         DELETE FROM iam.tenant WHERE id = '${tempTenant}';`,
-        [createdSessionIds, createdAlertIds],
-      )
-      .catch(() => undefined);
+    const cleanClient = await ownerPool.connect().catch(() => null);
+    if (cleanClient) {
+      try {
+        await cleanClient.query('BEGIN');
+        await cleanClient.query(`SELECT set_config('app.tenant_id', 'tenant-demo', true)`);
+        await cleanClient.query(
+          `DELETE FROM app_runtime.ai_messages WHERE tenant_id = 'tenant-demo' AND session_id = ANY($1::text[])`,
+          [createdSessionIds],
+        );
+        await cleanClient.query(
+          `DELETE FROM app_runtime.ai_sessions WHERE tenant_id = 'tenant-demo' AND id = ANY($1::text[])`,
+          [createdSessionIds],
+        );
+        await cleanClient.query(
+          `DELETE FROM app_runtime.consent_records WHERE tenant_id = 'tenant-demo' AND student_id = 's1' AND purpose = 'ai'`,
+        );
+        await cleanClient.query(
+          `DELETE FROM app_runtime.safety_deliveries WHERE tenant_id = 'tenant-demo' AND alert_id = ANY($1::text[])`,
+          [createdAlertIds],
+        );
+        await cleanClient.query(
+          `DELETE FROM app_runtime.safety_alerts WHERE tenant_id = 'tenant-demo' AND id = ANY($1::text[])`,
+          [createdAlertIds],
+        );
+        await cleanClient.query(
+          `DELETE FROM app_runtime.notifications WHERE tenant_id = 'tenant-demo' AND title IN ('有同学需要你现在回应', '孩子刚才向老师求助了')`,
+        );
+        await cleanClient.query(
+          `UPDATE app_runtime.safety_rules SET hits_30d = 1 WHERE tenant_id = 'tenant-demo' AND id = 'rr2'`,
+        );
+        await cleanClient.query(`SELECT set_config('app.tenant_id', $1, true)`, [tempTenant]);
+        await cleanClient.query(`DELETE FROM iam.tenant WHERE id = $1`, [tempTenant]);
+        await cleanClient.query('COMMIT');
+      } catch {
+        await cleanClient.query('ROLLBACK').catch(() => undefined);
+      } finally {
+        cleanClient.release();
+      }
+    }
     await app.close();
     await appPool.end();
     await ownerPool.end();

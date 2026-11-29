@@ -524,6 +524,16 @@ export class IdentityDailyService {
     return this.repo.isActivated(ctx, account);
   }
 
+  async resolveSubjectStudentIds(ctx: TenantCtx, user: DirectoryUserRow): Promise<string[]> {
+    const out = new Set<string>();
+    if (user.student_id) out.add(user.student_id);
+    if (user.roles.includes(Roles.guardian)) {
+      const boundChildren = await this.repo.getGuardianChildren(ctx, user.account);
+      if (boundChildren[0]?.id) out.add(boundChildren[0].id);
+    }
+    return [...out];
+  }
+
   async recordSensitive(
     account: string,
     route: RouteName,

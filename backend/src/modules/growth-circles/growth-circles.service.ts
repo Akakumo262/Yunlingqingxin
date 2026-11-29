@@ -200,12 +200,17 @@ export class GrowthCirclesService {
     u: DirectoryUserRow,
     circle: Pick<CircleRow, 'type' | 'class_id'>,
   ): Promise<boolean> {
-    if (circle.type !== 'class' || !circle.class_id) return true;
+    if (circle.type !== 'class') return true;
     if (u.roles.includes(Role.moderator) || u.roles.includes(Role.operator)) {
       return true;
     }
+    if (!circle.class_id) return false;
     if (u.roles.includes(Role.psychologist)) {
-      if (!u.school_id) return true;
+      if (!u.school_id) return false;
+      const classSchoolId = await this.directory.resolveClassSchoolId(ctx, circle.class_id);
+      if (classSchoolId) {
+        return classSchoolId === u.school_id;
+      }
       const classStudents = await this.directory.listStudents(ctx, { classId: circle.class_id });
       return classStudents.length > 0 && classStudents.every((s) => s.school_id === u.school_id);
     }
@@ -287,15 +292,35 @@ export class GrowthCirclesService {
     );
   }
 
-  private async resolveHeadTeacherIds(ctx: TenantCtx, schoolId?: string | null): Promise<string[]> {
-    const scoped = await this.directory.listUsersByRole(
-      ctx,
-      Role.headTeacher,
-      schoolId ? { schoolId } : undefined,
-    );
-    if (scoped.length > 0) return scoped.map((t) => t.id);
-    const all = await this.directory.listUsersByRole(ctx, Role.headTeacher);
-    return all.map((t) => t.id);
+  private async resolveHeadTeacherIdsForPost(
+    ctx: TenantCtx,
+    circle: Pick<CircleRow, 'type' | 'class_id'> | null,
+    authorId: string,
+    knownAuthorSchoolId?: string | null,
+  ): Promise<string[]> {
+    if (circle?.type === 'class') {
+      if (!circle.class_id) return [];
+      const classTeachers = await this.directory.listUsersByRole(ctx, Role.headTeacher, {
+        classId: circle.class_id,
+      });
+      return classTeachers.filter((t) => t.class_id === circle.class_id).map((t) => t.id);
+    }
+
+    let authorSchoolId = knownAuthorSchoolId ?? null;
+    if (!authorSchoolId) {
+      const authorUser = await this.directory.findUserById(ctx, authorId);
+      authorSchoolId = authorUser?.school_id ?? null;
+      if (!authorSchoolId) {
+        const authorStu = await this.directory.findStudent(ctx, authorUser?.student_id ?? authorId);
+        authorSchoolId = authorStu?.school_id ?? null;
+      }
+    }
+    if (!authorSchoolId) return [];
+
+    const schoolTeachers = await this.directory.listUsersByRole(ctx, Role.headTeacher, {
+      schoolId: authorSchoolId,
+    });
+    return schoolTeachers.filter((t) => t.school_id === authorSchoolId).map((t) => t.id);
   }
 
   async listModerationLogs(ctx: TenantCtx, postId: string): Promise<CircleModerationLogRow[]> {
@@ -378,7 +403,7 @@ export class GrowthCirclesService {
         }
 
         const normalizedContent = InputNormalizerAndCrisisGuard.stripInvisible(b.content);
-        const spacedPhoneRe = /(?<!\d)1[3-9]\d[\s-]*\d{4}[\s-]*\d{4}(?!\d)/;
+        const spacedPhoneRe = /(?:\+86[\s-]*|(?<!\d)(?:0086|86)[\s-]*|(?<!\d))1[3-9]\d[\s-]*\d{4}[\s-]*\d{4}(?!\d)/;
         if (fixtures.POST_BANNED.some((re) => re.test(normalizedContent)) || spacedPhoneRe.test(normalizedContent)) {
           throw new Problem(
             422,
@@ -409,7 +434,7 @@ export class GrowthCirclesService {
         let status: PostStatus = 'published';
         let moderationWhy: ModerationWhy | null = null;
         if (isStudent) {
-          if (priorCount < 3 && !keywordHit) {
+          if (priorCount < 3 && !keywordHit && !crisisCheck.crisisMatched) {
             status = 'pending_review';
             moderationWhy = 'new_user';
           } else if (keywordHit || crisisCheck.crisisMatched) {
@@ -455,15 +480,17 @@ export class GrowthCirclesService {
           );
         }
         if (status === 'pending_review') {
-          const htIds = await this.resolveHeadTeacherIds(ctx, u.school_id);
-          await this.notifications.notify(
-            ctx,
-            htIds,
-            'circle',
-            '有一条新帖等你看过',
-            `${nickname}：${b.content.slice(0, 30)}`,
-            { page: 'circles' },
-          );
+          const htIds = await this.resolveHeadTeacherIdsForPost(ctx, circle, u.id, u.school_id);
+          if (htIds.length > 0) {
+            await this.notifications.notify(
+              ctx,
+              htIds,
+              'circle',
+              '有一条新帖等你看过',
+              `${nickname}：${b.content.slice(0, 30)}`,
+              { page: 'circles' },
+            );
+          }
         }
 
         await this.auditAllow(u, name, req.purpose, created.id, req.requestId, {
@@ -499,15 +526,17 @@ export class GrowthCirclesService {
           throw new Problem(404, 'NOT_FOUND', '帖子不存在');
         }
 
-        const htIds = await this.resolveHeadTeacherIds(ctx, u.school_id);
-        await this.notifications.notify(
-          ctx,
-          htIds,
-          'circle',
-          '有一条帖子被举报',
-          `${reported.nickname}：${reported.content.slice(0, 30)}`,
-          { page: 'circles' },
-        );
+        const htIds = await this.resolveHeadTeacherIdsForPost(ctx, circle, reported.author_id);
+        if (htIds.length > 0) {
+          await this.notifications.notify(
+            ctx,
+            htIds,
+            'circle',
+            '有一条帖子被举报',
+            `${reported.nickname}：${reported.content.slice(0, 30)}`,
+            { page: 'circles' },
+          );
+        }
 
         if (b.reason === 'self_harm' && !reported.is_teacher && this.triggerRuleAlert) {
           const authorStu = await this.directory.findStudent(ctx, reported.author_id);

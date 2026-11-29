@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { promises as dnsPromises } from 'node:dns';
+import { isIP, isIPv4, isIPv6 } from 'node:net';
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { fixtures } from '@yunling/contracts/dist/mock';
 import {
@@ -167,7 +169,20 @@ export class PublishedKnowledgeRetriever {
 
     const contentMap = new Map(contents.map((c) => [c.id, c]));
     const careerMap = new Map(careers.map((c) => [c.id, c]));
-    const activityMap = new Map(fixtures.ACTIVITIES.map((a) => [a.id, a.title]));
+    const activityMap =
+      ctx.tenantId === fixtures.TENANT_ID
+        ? new Map(fixtures.ACTIVITIES.map((a) => [a.id, a.title]))
+        : new Map<string, string>();
+
+    if (contents.length === 0 && careers.length === 0 && activityMap.size === 0) {
+      return {
+        grounded: false,
+        localAnswer: fixtures.AI_FALLBACK,
+        sources: [],
+        suggestions: ['你能帮我做什么', '我想找老师聊'],
+        contextSnippets: [],
+      };
+    }
 
     const resolveSources = (ids: string[]): AiMessageSource[] => {
       const out: AiMessageSource[] = [];
@@ -204,7 +219,16 @@ export class PublishedKnowledgeRetriever {
     for (const cand of qaCandidates) {
       const topQa = cand.entry;
       const resolved = resolveSources(topQa.sources);
-      if (topQa.sources.length === 0 || resolved.length > 0) {
+      if (topQa.sources.length === 0) {
+        return {
+          grounded: false,
+          localAnswer: topQa.answer,
+          sources: [],
+          suggestions: topQa.next ? [...topQa.next] : ['最近有什么活动', '我想找老师聊'],
+          contextSnippets: [],
+        };
+      }
+      if (resolved.length > 0) {
         return {
           grounded: true,
           localAnswer: topQa.answer,
@@ -235,12 +259,13 @@ export class PublishedKnowledgeRetriever {
         ? top.takeaways.map((t, idx) => `${idx + 1}. ${t}`).join('\n')
         : top.summary;
       const sourceIds = [...contentHits.map((h) => h.id), ...careerHits.map((c) => c.id)].slice(0, 4);
+      const resolved = resolveSources(sourceIds);
       return {
-        grounded: true,
+        grounded: resolved.length > 0,
         localAnswer: `平台上有一篇《${top.title}》讲到了这个：\n${points}\n想看完整内容，点下面的出处。`,
-        sources: resolveSources(sourceIds),
+        sources: resolved,
         suggestions: [`${top.tags?.[0] ?? '这个'}还有别的办法吗`, '我想找老师聊'],
-        contextSnippets: contentHits.map((h) => `《${h.title}》：${h.summary}`),
+        contextSnippets: resolved.length > 0 ? contentHits.map((h) => `《${h.title}》：${h.summary}`) : [],
       };
     }
 
@@ -294,7 +319,7 @@ export class OutboundPiiScrubber {
       return '[已脱敏证件号]';
     });
 
-    text = text.replace(/(?<!\d)1[3-9]\d[\s-]*\d{4}[\s-]*\d{4}(?!\d)/g, () => {
+    text = text.replace(/(?:\+86[\s-]*|(?<!\d)(?:0086|86)[\s-]*|(?<!\d))1[3-9]\d[\s-]*\d{4}[\s-]*\d{4}(?!\d)/g, () => {
       redacted.add('phone');
       return '[已脱敏手机号]';
     });
@@ -341,6 +366,8 @@ export interface LLMGenerateInput {
 
 export type LLMTransport = (input: LLMGenerateInput & { provider: string; modelName: string; endpoint: string; apiKey: string }) => Promise<string>;
 
+export type LLMDnsLookup = (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+
 export interface LLMProviderOptions {
   provider?: string;
   modelName?: string;
@@ -348,12 +375,64 @@ export interface LLMProviderOptions {
   apiKey?: string;
   timeoutMs?: number;
   transport?: LLMTransport;
+  dnsLookup?: LLMDnsLookup;
+}
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  if (!isIPv4(ip)) return null;
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return [parts[0], parts[1], parts[2], parts[3]];
+}
+
+function isNonPublicIpv4Octets([a, b, c]: [number, number, number, number]): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 0 && c === 2) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
+    a >= 224
+  );
+}
+
+function expandIpv6Words(rawIp: string): number[] | null {
+  if (rawIp.includes('%')) return null;
+  if (!isIPv6(rawIp)) return null;
+  let working = rawIp.toLowerCase();
+  const lastColon = working.lastIndexOf(':');
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
+    const v4 = parseIpv4Octets(working.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const full = [...left, ...Array<string>(missing).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const words = full.map((h) => Number.parseInt(h, 16));
+  if (words.some((w) => !Number.isInteger(w) || w < 0 || w > 0xffff)) return null;
+  return words;
 }
 
 /**
  * 第三道防线后半段：LLMProviderAdapter
  * - 严格白名单校验仅允许国产模型提供商，非国产模型配置一律拦截不发外网请求；
- * - 未配置密钥或调用超时/异常时，自动优雅降级至本地已核验知识检索回复（local-rag-v1）。
+ * - 强制 https: 协议、拦截 localhost/.local/.internal 及全网段私网/环回/链路本地/CGNAT/未指定 IPv4/IPv6（含 DNS 全记录核验）与 redirect: 'error'；
+ * - 未配置密钥或调用超时/异常/SSRF 拦截时，自动优雅降级至本地已核验知识检索回复（local-rag-v1）。
  */
 export class LLMProviderAdapter {
   private readonly provider: string;
@@ -362,6 +441,7 @@ export class LLMProviderAdapter {
   private readonly apiKey: string;
   private readonly timeoutMs: number;
   private readonly transport?: LLMTransport;
+  private readonly dnsLookup?: LLMDnsLookup;
 
   constructor(options: LLMProviderOptions = {}) {
     this.provider = (options.provider ?? process.env.AI_PROVIDER ?? '').trim().toLowerCase();
@@ -370,16 +450,112 @@ export class LLMProviderAdapter {
     this.apiKey = (options.apiKey ?? process.env.AI_API_KEY ?? '').trim();
     this.timeoutMs = options.timeoutMs ?? 3500;
     this.transport = options.transport;
+    this.dnsLookup = options.dnsLookup;
   }
 
   static isAllowedDomesticProvider(provider: string): boolean {
     return ALLOWED_DOMESTIC_PROVIDERS.has(provider.trim().toLowerCase());
   }
 
+  static isNonPublicIp(rawIp: string): boolean {
+    const trimmed = rawIp.trim().replace(/^\[|\]$/g, '');
+    if (!trimmed || trimmed.includes('%')) return true;
+    const v4 = parseIpv4Octets(trimmed);
+    if (v4) return isNonPublicIpv4Octets(v4);
+
+    const w = expandIpv6Words(trimmed);
+    if (!w) return true;
+
+    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) {
+      return true;
+    }
+    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0xffff) {
+      return true;
+    }
+    if (w[0] === 0x0064 && w[1] === 0xff9b) {
+      return true;
+    }
+    if ((w[0] & 0xfe00) === 0xfc00) return true;
+    if ((w[0] & 0xffc0) === 0xfe80 || (w[0] & 0xffc0) === 0xfec0) return true;
+    if ((w[0] & 0xff00) === 0xff00) return true;
+    if (w[0] === 0x2001 && (w[1] === 0x0db8 || w[1] === 0x0000 || (w[1] === 0x0002 && w[2] === 0x0000))) {
+      return true;
+    }
+    if (w[0] === 0x2002) {
+      const embedded: [number, number, number, number] = [
+        (w[1] >> 8) & 0xff,
+        w[1] & 0xff,
+        (w[2] >> 8) & 0xff,
+        w[2] & 0xff,
+      ];
+      if (isNonPublicIpv4Octets(embedded)) return true;
+    }
+    if (w[0] === 0x0100 && w[1] === 0 && w[2] === 0 && w[3] === 0) return true;
+
+    return false;
+  }
+
+  private async isSafeHttpsEndpoint(rawEndpoint: string, signal: AbortSignal): Promise<boolean> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawEndpoint);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+
+    const rawHost = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+    if (!rawHost) return false;
+    if (
+      rawHost === 'localhost' ||
+      rawHost === 'ip6-localhost' ||
+      rawHost === 'ip6-loopback' ||
+      rawHost.endsWith('.localhost') ||
+      rawHost.endsWith('.local') ||
+      rawHost.endsWith('.internal') ||
+      rawHost.endsWith('.home.arpa') ||
+      rawHost.endsWith('.lan')
+    ) {
+      return false;
+    }
+
+    if (isIP(rawHost) !== 0) {
+      return !LLMProviderAdapter.isNonPublicIp(rawHost);
+    }
+
+    const lookupFn = this.dnsLookup ?? ((hostname: string) => dnsPromises.lookup(hostname, { all: true }));
+    try {
+      const records = await Promise.race([
+        lookupFn(rawHost),
+        new Promise<never>((_, reject) => {
+          if (signal.aborted) {
+            reject(new Error('LLM_TIMEOUT'));
+            return;
+          }
+          signal.addEventListener('abort', () => reject(new Error('LLM_TIMEOUT')), { once: true });
+        }),
+      ]);
+      if (!Array.isArray(records) || records.length === 0) return false;
+      return records.every(
+        (r) => Boolean(r?.address) && isIP(r.address) !== 0 && !LLMProviderAdapter.isNonPublicIp(r.address),
+      );
+    } catch (err: any) {
+      if (err?.message === 'LLM_TIMEOUT') throw err;
+      return false;
+    }
+  }
+
   async generateOrFallback(
     input: Omit<LLMGenerateInput, 'signal'>,
     fallbackAnswer: string,
-  ): Promise<{ text: string; model: string; degraded: boolean; blockedProvider?: boolean }> {
+  ): Promise<{
+    text: string;
+    model: string;
+    degraded: boolean;
+    blockedProvider?: boolean;
+    blockedEndpoint?: boolean;
+  }> {
     if (!this.provider || this.provider === 'local' || this.provider === 'disabled') {
       return { text: fallbackAnswer, model: 'local-rag-v1', degraded: true };
     }
@@ -403,6 +579,18 @@ export class LLMProviderAdapter {
     timer.unref?.();
 
     try {
+      if (!this.transport || this.endpoint) {
+        const safeEndpoint = await this.isSafeHttpsEndpoint(this.endpoint, controller.signal);
+        if (!safeEndpoint) {
+          return {
+            text: fallbackAnswer,
+            model: 'local-rag-v1',
+            degraded: true,
+            blockedEndpoint: true,
+          };
+        }
+      }
+
       let generated: string;
       if (this.transport) {
         generated = await Promise.race([
@@ -424,6 +612,7 @@ export class LLMProviderAdapter {
           : '你是云岭青心教师成长支持助手。仅依据提供的平台已审核内容作答，严禁医疗诊断与处方用药建议。';
         const res = await fetch(this.endpoint, {
           method: 'POST',
+          redirect: 'error',
           headers: {
             'content-type': 'application/json',
             authorization: `Bearer ${this.apiKey}`,
@@ -452,7 +641,16 @@ export class LLMProviderAdapter {
         return { text: fallbackAnswer, model: 'local-rag-v1', degraded: true };
       }
       return { text: generated.trim(), model: `${this.provider}:${effectiveModel}`, degraded: false };
-    } catch {
+    } catch (err: any) {
+      const errMsg = `${err?.message ?? ''} ${err?.cause?.message ?? ''}`.toLowerCase();
+      if (errMsg.includes('redirect')) {
+        return {
+          text: fallbackAnswer,
+          model: 'local-rag-v1',
+          degraded: true,
+          blockedEndpoint: true,
+        };
+      }
       return { text: fallbackAnswer, model: 'local-rag-v1', degraded: true };
     } finally {
       clearTimeout(timer);
@@ -690,37 +888,51 @@ export class AiCompanionService implements OnModuleDestroy {
           ? true
           : await this.hasAiConsent(ctx, u.student_id);
 
-      // 校验续聊 session_id 的归属与 30 天有效期（跨用户不泄露过期与否）
-      if (b.session_id) {
-        const inspected = await this.repo.inspectSession(ctx, b.session_id);
-        if (inspected.state === 'expired') {
-          if (inspected.userId !== u.id) {
-            throw new Problem(404, 'NOT_FOUND', '会话不存在');
-          }
-          throw new Problem(404, 'NOT_FOUND', '对话已过期，请开启新对话');
-        }
-        if (inspected.state === 'active' && inspected.session.user_id !== u.id) {
-          throw new Problem(404, 'NOT_FOUND', '会话不存在');
-        }
-      }
-
-      // ── 第一道防线：InputNormalizerAndCrisisGuard（绝对最高优先级，即便撤回 AI 同意亦必须执行生命安全熔断） ──
+      // ── 第一道防线：InputNormalizerAndCrisisGuard（绝对最高优先级，前置在 session_id 过期/异主 404 与 AI 同意门禁之前执行） ──
       const guardRes = this.guard.inspect(b.message);
       if (guardRes.crisisMatched) {
-        let crisisSessionId = b.session_id ?? `ai-${randomUUID()}`;
+        let reusableSessionId: string | undefined;
+        if (b.session_id) {
+          const inspected = await this.repo.inspectSession(ctx, b.session_id);
+          if (inspected.state === 'active' && inspected.session.user_id === u.id) {
+            reusableSessionId = b.session_id;
+          }
+        }
+
+        let crisisSessionId = reusableSessionId ?? `ai-${randomUUID()}`;
         let crisisTurn = 1;
         if (aiConsented) {
-          const saved = await this.repo.saveTurn(ctx, {
-            sessionId: b.session_id,
-            userId: u.id,
-            userMessage: b.message,
-            assistantMessage: fixtures.AI_CRISIS_REPLY,
-            crisisTriggered: true,
-            model: 'crisis-guardrail-shortcircuit',
-            promptVersion: PROMPT_VERSION,
-            sources: [],
-            ttlMs: this.messageTtlMs,
-          });
+          let saved;
+          try {
+            saved = await this.repo.saveTurn(ctx, {
+              sessionId: crisisSessionId,
+              userId: u.id,
+              userMessage: b.message,
+              assistantMessage: fixtures.AI_CRISIS_REPLY,
+              crisisTriggered: true,
+              model: 'crisis-guardrail-shortcircuit',
+              promptVersion: PROMPT_VERSION,
+              sources: [],
+              ttlMs: this.messageTtlMs,
+            });
+          } catch (saveErr) {
+            if (reusableSessionId && saveErr instanceof Problem && saveErr.getStatus() === 404) {
+              crisisSessionId = `ai-${randomUUID()}`;
+              saved = await this.repo.saveTurn(ctx, {
+                sessionId: crisisSessionId,
+                userId: u.id,
+                userMessage: b.message,
+                assistantMessage: fixtures.AI_CRISIS_REPLY,
+                crisisTriggered: true,
+                model: 'crisis-guardrail-shortcircuit',
+                promptVersion: PROMPT_VERSION,
+                sources: [],
+                ttlMs: this.messageTtlMs,
+              });
+            } else {
+              throw saveErr;
+            }
+          }
           crisisSessionId = saved.sessionId;
           crisisTurn = saved.turn;
         }
@@ -746,6 +958,20 @@ export class AiCompanionService implements OnModuleDestroy {
           remind_human: true,
         };
         return { status: 200, body: resBody };
+      }
+
+      // 非危机常规对话：校验续聊 session_id 的归属与 30 天有效期（跨用户不泄露过期与否）
+      if (b.session_id) {
+        const inspected = await this.repo.inspectSession(ctx, b.session_id);
+        if (inspected.state === 'expired') {
+          if (inspected.userId !== u.id) {
+            throw new Problem(404, 'NOT_FOUND', '会话不存在');
+          }
+          throw new Problem(404, 'NOT_FOUND', '对话已过期，请开启新对话');
+        }
+        if (inspected.state === 'active' && inspected.session.user_id !== u.id) {
+          throw new Problem(404, 'NOT_FOUND', '会话不存在');
+        }
       }
 
       // 非危机常规对话：若学生已撤回“AI 成长助手”同意，拒绝保存与生成并记录 deny 审计
@@ -798,7 +1024,7 @@ export class AiCompanionService implements OnModuleDestroy {
       let candidateAnswer = retrieved.localAnswer;
       let usedModel = 'local-rag-v1';
 
-      if (retrieved.grounded) {
+      if (retrieved.grounded && retrieved.sources.length > 0) {
         const llmRes = await this.llmAdapter.generateOrFallback(
           {
             scrubbedUserQuery: scrubbed.scrubbedText,
