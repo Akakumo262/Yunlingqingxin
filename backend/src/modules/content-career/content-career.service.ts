@@ -344,51 +344,6 @@ export class ContentCareerService {
     );
   }
 
-  private fallbackSearchActivities(q: string, actor: DirectoryUserRow): ActivityCard[] {
-    const now = Date.now();
-    const DAY_MS = 86_400_000;
-    const HOUR_MS = 3_600_000;
-    const candidates = fixtures.ACTIVITIES.map((a) => {
-      const startBase = now + a.day * DAY_MS;
-      const startAt = new Date(new Date(startBase).setHours(a.hour, 0, 0, 0));
-      const endAt = new Date(startAt.getTime() + a.hours * HOUR_MS);
-      const status: ActivityCard['status'] =
-        now > endAt.getTime()
-          ? 'ended'
-          : now >= startAt.getTime()
-            ? 'ongoing'
-            : a.signed >= a.capacity
-              ? 'full'
-              : 'open';
-      return {
-        seed: a,
-        card: {
-          id: a.id,
-          edu: a.edu,
-          title: a.title,
-          organizer: a.organizer,
-          organizer_type: a.organizer_type,
-          start_at: startAt.toISOString(),
-          end_at: endAt.toISOString(),
-          place: a.place,
-          capacity: a.capacity,
-          signed_count: Math.min(a.capacity, a.signed),
-          status,
-          audience: a.audience,
-          ...(actor.student_id ? { my_status: 'none' as const } : {}),
-        } satisfies ActivityCard,
-      };
-    }).filter((x) => x.card.status !== 'ended');
-
-    return rankItems(q, candidates, (x) => [
-      x.seed.title,
-      [FIVE_EDU_NAME[x.seed.edu], x.seed.organizer],
-      x.seed.intro,
-    ])
-      .slice(0, 4)
-      .map((x) => x.card);
-  }
-
   /** 供 IdentityDailyService.homeGet 直读已发布学生向推荐内容（唯一权威数据源） */
   async recommendForHome(ctx: TenantCtx, user: DirectoryUserRow): Promise<ContentCard[]> {
     const studentChannels = CONTENT_CHANNELS.filter((ch) => ch !== 'parent' && ch !== 'teacher');
@@ -803,7 +758,7 @@ export class ContentCareerService {
           this.repo.loadDiscoveryMap(topContents.map((r) => r.id)),
           this.deps.searchActivities
             ? Promise.resolve(this.deps.searchActivities(u, q))
-            : Promise.resolve(this.fallbackSearchActivities(q, u)),
+            : Promise.resolve([] as ActivityCard[]),
         ]);
 
         const rankedCareers = rankItems(q, allCareers, (c) => [

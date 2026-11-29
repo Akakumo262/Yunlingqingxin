@@ -71,20 +71,20 @@
 | 65 | MoreRoutes | collectionList | GET | `/collections` | independent_pg_repo | M6-content-career 独立仓储 |
 | 66 | MoreRoutes | collectionGet | GET | `/collections/:id` | independent_pg_repo | M6-content-career 独立仓储 |
 | 67 | MoreRoutes | contentAdminList | GET | `/admin/contents` | independent_pg_repo | M6-content-career 独立仓储 |
-| 68 | MoreRoutes | planList | GET | `/plans` | mock_fallback | M2+ 分模块迁移 |
-| 69 | MoreRoutes | planJoin | POST | `/plans/:id/join` | mock_fallback | M2+ 分模块迁移 |
-| 70 | MoreRoutes | planQuit | DELETE | `/plans/:id/join` | mock_fallback | M2+ 分模块迁移 |
-| 71 | MoreRoutes | planStepDone | POST | `/plans/:id/steps/:day/done` | mock_fallback | M2+ 分模块迁移 |
-| 72 | MoreRoutes | microActionDone | POST | `/micro-actions/:id/done` | mock_fallback | M2+ 分模块迁移 |
-| 73 | MoreRoutes | activityList | GET | `/activities` | mock_fallback | M2+ 分模块迁移 |
-| 74 | MoreRoutes | activityGet | GET | `/activities/:id` | mock_fallback | M2+ 分模块迁移 |
-| 75 | MoreRoutes | activitySignup | POST | `/activities/:id/signup` | mock_fallback | M2+ 分模块迁移 |
-| 76 | MoreRoutes | activityCancel | DELETE | `/activities/:id/signup` | mock_fallback | M2+ 分模块迁移 |
-| 77 | MoreRoutes | activityCheckIn | POST | `/activities/:id/check-in` | mock_fallback | M2+ 分模块迁移 |
-| 78 | MoreRoutes | activityReflect | POST | `/activities/:id/reflection` | mock_fallback | M2+ 分模块迁移 |
-| 79 | MoreRoutes | activityCreate | POST | `/activities` | mock_fallback | M2+ 分模块迁移 |
-| 80 | MoreRoutes | activityRoster | GET | `/activities/:id/roster` | mock_fallback | M2+ 分模块迁移 |
-| 81 | MoreRoutes | activityWitness | POST | `/activities/:id/witness` | mock_fallback | M2+ 分模块迁移 |
+| 68 | MoreRoutes | planList | GET | `/plans` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 69 | MoreRoutes | planJoin | POST | `/plans/:id/join` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 70 | MoreRoutes | planQuit | DELETE | `/plans/:id/join` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 71 | MoreRoutes | planStepDone | POST | `/plans/:id/steps/:day/done` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 72 | MoreRoutes | microActionDone | POST | `/micro-actions/:id/done` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 73 | MoreRoutes | activityList | GET | `/activities` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 74 | MoreRoutes | activityGet | GET | `/activities/:id` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 75 | MoreRoutes | activitySignup | POST | `/activities/:id/signup` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 76 | MoreRoutes | activityCancel | DELETE | `/activities/:id/signup` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 77 | MoreRoutes | activityCheckIn | POST | `/activities/:id/check-in` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 78 | MoreRoutes | activityReflect | POST | `/activities/:id/reflection` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 79 | MoreRoutes | activityCreate | POST | `/activities` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 80 | MoreRoutes | activityRoster | GET | `/activities/:id/roster` | independent_pg_repo | M8-plans-activities 独立仓储 |
+| 81 | MoreRoutes | activityWitness | POST | `/activities/:id/witness` | independent_pg_repo | M8-plans-activities 独立仓储 |
 | 82 | MoreRoutes | passportAddRecord | POST | `/passport/records` | independent_pg_repo | M2+ 分模块迁移 |
 | 83 | MoreRoutes | passportUpdate | PATCH | `/passport` | independent_pg_repo | M2+ 分模块迁移 |
 | 84 | MoreRoutes | noticeList | GET | `/notifications` | independent_pg_repo | M5前置底座-NotificationService |
@@ -125,6 +125,6 @@
 
 ## 汇总
 
-- independent_pg_repo: 73
+- independent_pg_repo: 87
 - partial_pg: 0
-- mock_fallback: 45
+- mock_fallback: 31

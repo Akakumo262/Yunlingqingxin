@@ -15,6 +15,8 @@ import { ProblemFilter } from '../../common/problem';
 import { RuntimeService } from '../../infra/runtime';
 import { ContentCareerRepository } from '../content-career/content-career.repository';
 import { ContentCareerService } from '../content-career/content-career.service';
+import { PlansActivitiesRepository } from '../plans-activities/plans-activities.repository';
+import { PlansActivitiesService } from '../plans-activities/plans-activities.service';
 import { AiCompanionRepository } from './ai-companion.repository';
 import {
   AiCompanionService,
@@ -40,6 +42,8 @@ function buildOfflineHarness(options?: {
   const audit = new AuditService(null, crypto);
   const contentRepo = new ContentCareerRepository(null);
   const contentService = new ContentCareerService(contentRepo, audit, { directory });
+  const plansActivitiesRepo = new PlansActivitiesRepository(null, crypto);
+  const plansActivitiesService = new PlansActivitiesService(plansActivitiesRepo, audit, { directory });
   let aiConsented = options?.aiConsented ?? true;
 
   const retriever = new PublishedKnowledgeRetriever({
@@ -50,6 +54,10 @@ function buildOfflineHarness(options?: {
     listCareerCards: async (ctx) => {
       options?.onRetrieverCall?.();
       return contentService.listCareerCardsForKnowledge(ctx);
+    },
+    listPublishedActivities: async (ctx) => {
+      options?.onRetrieverCall?.();
+      return plansActivitiesService.listActivitiesForKnowledge(ctx);
     },
   });
 

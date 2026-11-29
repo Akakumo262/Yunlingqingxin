@@ -20,6 +20,7 @@
     "test:ai-companion": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/ai-companion/ai-companion.service.spec.js",
     "test:growth-circles": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/growth-circles/growth-circles.service.spec.js",
     "test:ai-circles": "npm.cmd run test:ai-companion && npm.cmd run test:growth-circles",
+    "test:plans-activities": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/plans-activities/plans-activities.service.spec.js",
     "test:redteam": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/common/redteam-regression.spec.js"
   },
   "dependencies": {

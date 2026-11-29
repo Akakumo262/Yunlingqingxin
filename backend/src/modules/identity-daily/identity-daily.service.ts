@@ -10,6 +10,7 @@ import {
   PassportUpdateReq,
   PasswordLoginReq,
   WechatLoginReq,
+  type ActivityCard,
   type ConsentItem,
   type ContentCard,
   type GuardianSummary,
@@ -425,6 +426,14 @@ export interface IdentityDailyDeps {
   hasActiveL3Alert?: (ctx: TenantCtx, studentId: string) => Promise<boolean>;
   recommendContentsForHome?: (ctx: TenantCtx, user: DirectoryUserRow) => Promise<ContentCard[]>;
   listParentCourses?: (ctx: TenantCtx, user: DirectoryUserRow) => Promise<ContentCard[]>;
+  getPlansActivitiesForHome?: (
+    ctx: TenantCtx,
+    user: DirectoryUserRow,
+  ) => Promise<{
+    micro_action: HomeFeed['micro_action'];
+    plan: HomeFeed['plan'];
+    activities: ActivityCard[];
+  }>;
 }
 
 export class IdentityDailyService {
@@ -848,14 +857,21 @@ export class IdentityDailyService {
         }
         const dayIdx = Math.floor(Date.now() / DAY) % fixtures.MICRO_ACTIONS.length;
         const actionSeed = fixtures.MICRO_ACTIONS[dayIdx];
+        const plansActivities = this.deps.getPlansActivitiesForHome
+          ? await this.deps.getPlansActivitiesForHome(ctx, u)
+          : {
+              micro_action: { id: `ma${dayIdx}`, title: actionSeed.title, minutes: 3, edu: actionSeed.edu, done: false },
+              plan: null,
+              activities: [],
+            };
         const home: HomeFeed = {
           today_check_in: todayCheckIn,
           week,
-          micro_action: { id: `ma${dayIdx}`, title: actionSeed.title, minutes: 3, edu: actionSeed.edu, done: false },
+          micro_action: plansActivities.micro_action,
           recommended,
           from_teacher: [],
-          plan: null,
-          activities: [],
+          plan: plansActivities.plan,
+          activities: plansActivities.activities,
           unread,
         };
         return { status: 200, body: home };
