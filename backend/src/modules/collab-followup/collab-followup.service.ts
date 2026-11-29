@@ -448,6 +448,7 @@ export class CollabFollowupService {
           studentSchoolId: student.school_id,
           topic: b.topic ?? 'other',
           note: b.note,
+          todayDate: this.todayIsoDate(),
         });
 
         if (booked.outcome === 'slot_not_found') {
@@ -459,6 +460,9 @@ export class CollabFollowupService {
             slot_school_id: booked.slot.school_id,
           });
           throw new Problem(403, 'FORBIDDEN', '只能预约本校心理老师的时间');
+        }
+        if (booked.outcome === 'slot_expired') {
+          throw new Problem(409, 'CONFLICT', '该预约时段已过期，请选择今天或之后的时段');
         }
         if (booked.outcome === 'slot_taken') {
           throw new Problem(409, 'CONFLICT', '这个时间刚被约走了', '换一个时间试试');

@@ -102,6 +102,7 @@ export interface ClassPushRow {
 export type BookAppointmentResult =
   | { outcome: 'slot_not_found' }
   | { outcome: 'cross_school'; slot: AppointmentSlotRow }
+  | { outcome: 'slot_expired'; slot: AppointmentSlotRow }
   | { outcome: 'slot_taken' }
   | { outcome: 'created'; appointment: AppointmentRow; slot: AppointmentSlotRow };
 
@@ -754,14 +755,19 @@ export class CollabFollowupRepository {
       studentSchoolId: string;
       topic: AppointmentTopic;
       note?: string;
+      todayDate?: string;
     },
   ): Promise<BookAppointmentResult> {
+    const todayDate = input.todayDate ?? new Date().toISOString().slice(0, 10);
     if (!this.pool) {
       return this.withMemorySlotLock(ctx.tenantId, input.slotId, async () => {
         const slot = this.slotsMem.get(this.k(ctx.tenantId, input.slotId));
         if (!slot) return { outcome: 'slot_not_found' };
         if (slot.school_id !== input.studentSchoolId) {
           return { outcome: 'cross_school', slot: { ...slot } };
+        }
+        if (slot.slot_date < todayDate) {
+          return { outcome: 'slot_expired', slot: { ...slot } };
         }
         const activeDup = [...this.appointmentsMem.values()].some(
           (a) =>
@@ -829,6 +835,9 @@ export class CollabFollowupRepository {
       const lockedSlot = this.normalizeSlotRow(slotRes.rows[0]);
       if (lockedSlot.school_id !== input.studentSchoolId) {
         return { outcome: 'cross_school', slot: lockedSlot };
+      }
+      if (lockedSlot.slot_date < todayDate) {
+        return { outcome: 'slot_expired', slot: lockedSlot };
       }
       if (!lockedSlot.available) {
         return { outcome: 'slot_taken' };

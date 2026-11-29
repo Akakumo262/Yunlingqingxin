@@ -108,6 +108,10 @@ async function expectPgDenied(fn, label) {
       'app_runtime.home_school_notes',
       'app_runtime.home_school_note_replies',
       'app_runtime.class_pushes',
+      'app_runtime.institutions',
+      'app_runtime.institution_review_logs',
+      'app_runtime.roster_import_batches',
+      'app_runtime.announcements',
       'app_runtime.directory_orgs',
       'app_runtime.directory_users',
       'app_runtime.directory_students',
@@ -162,6 +166,10 @@ async function expectPgDenied(fn, label) {
       'home_school_notes',
       'home_school_note_replies',
       'class_pushes',
+      'institutions',
+      'institution_review_logs',
+      'roster_import_batches',
+      'announcements',
     ]) {
       const pkRes = await ownerPool.query(`
         SELECT array_agg(a.attname::text ORDER BY u.ord) AS cols
@@ -224,6 +232,8 @@ async function expectPgDenied(fn, label) {
           OR (table_name = 'appointments' AND column_name IN ('note', 'text', 'content', 'remark', 'message'))
           OR (table_name = 'home_school_notes' AND column_name IN ('content', 'text', 'body', 'reply', 'message', 'note'))
           OR (table_name = 'home_school_note_replies' AND column_name IN ('body', 'text', 'content', 'reply', 'message', 'note'))
+          OR (table_name = 'institutions' AND column_name IN ('license_no', 'contact_name', 'contact_phone', 'phone'))
+          OR (table_name = 'roster_import_batches' AND column_name IN ('sno', 'phone', 'guardian_phone', 'raw_rows'))
         )
     `);
     assert.equal(forbiddenPlainCols.rowCount, 0, `发现未清除的敏感明文列：${JSON.stringify(forbiddenPlainCols.rows)}`);
@@ -252,6 +262,10 @@ async function expectPgDenied(fn, label) {
       assert.equal((await bareClient.query(`SELECT * FROM app_runtime.home_school_notes`)).rowCount, 0, '无 GUC 裸查 home_school_notes 必须返回 0 行');
       assert.equal((await bareClient.query(`SELECT * FROM app_runtime.home_school_note_replies`)).rowCount, 0, '无 GUC 裸查 home_school_note_replies 必须返回 0 行');
       assert.equal((await bareClient.query(`SELECT * FROM app_runtime.class_pushes`)).rowCount, 0, '无 GUC 裸查 class_pushes 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.institutions`)).rowCount, 0, '无 GUC 裸查 institutions 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.institution_review_logs`)).rowCount, 0, '无 GUC 裸查 institution_review_logs 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.roster_import_batches`)).rowCount, 0, '无 GUC 裸查 roster_import_batches 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.announcements`)).rowCount, 0, '无 GUC 裸查 announcements 必须返回 0 行');
       assert.equal((await bareClient.query(`SELECT * FROM iam.tenant`)).rowCount, 0, '无 GUC 裸查 iam.tenant 必须返回 0 行');
     } finally {
       bareClient.release();
@@ -393,9 +407,49 @@ async function expectPgDenied(fn, label) {
           (tenant_id, id, school_id, class_id, content_id, teacher_id, teacher_name, message)
         VALUES ('tenant-sec-check-a', 'pu-sec-1', 'o-s1', 'c1', 'ct-sec-1', 't1', '李老师', '推荐阅读')
       `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.institutions
+          (tenant_id, id, type, name, intro, services, district, status, qualification_ciphertext, qualification_iv, qualification_tag, contact_phone_hmac)
+        VALUES ('tenant-sec-check-a', 'in-sec-1', 'counseling', 'A机构', '简介', ARRAY['家长课堂'], '红塔区', 'applied', 'c', 'i', 't', 'h')
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.institution_review_logs
+          (tenant_id, id, institution_id, reviewer_id, reviewer_role, reviewer_name, approve, from_status, to_status, prev_version, new_version)
+        VALUES ('tenant-sec-check-a', 'irl-sec-1', 'in-sec-1', 'o1', 'operator', '平台运营', true, 'applied', 'approved', 1, 2)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.roster_import_batches
+          (tenant_id, id, school_id, operator_id, operator_role, operator_name, total_rows, valid_rows, imported_count, error_count)
+        VALUES ('tenant-sec-check-a', 'rib-sec-1', 'o-s1', 't4', 'school_admin', '学校信息员', 2, 1, 1, 1)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.announcements
+          (tenant_id, id, scope, school_id, audience, title, body, author_id, author_name)
+        VALUES ('tenant-sec-check-a', 'an-sec-1', 'school', 'o-s1', 'all', 'A校公告', '正文', 't3', '杨校长')
+      `);
 
       await rlsClient.query(`SELECT set_config('app.tenant_id', 'tenant-sec-check-b', true)`);
       // 跨租户同 ID 写入不冲突
+      await rlsClient.query(`
+        INSERT INTO app_runtime.institutions
+          (tenant_id, id, type, name, intro, services, district, status)
+        VALUES ('tenant-sec-check-b', 'in-sec-1', 'hospital', 'B机构', '简介', ARRAY['心理评估'], '江川区', 'approved')
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.institution_review_logs
+          (tenant_id, id, institution_id, reviewer_id, reviewer_role, reviewer_name, approve, from_status, to_status, prev_version, new_version)
+        VALUES ('tenant-sec-check-b', 'irl-sec-1', 'in-sec-1', 'o1', 'operator', '平台运营', true, 'applied', 'approved', 1, 2)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.roster_import_batches
+          (tenant_id, id, school_id, operator_id, operator_role, operator_name, total_rows, valid_rows, imported_count, error_count)
+        VALUES ('tenant-sec-check-b', 'rib-sec-1', 'o-s1', 't4', 'school_admin', '学校信息员', 1, 1, 1, 0)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.announcements
+          (tenant_id, id, scope, school_id, audience, title, body, author_id, author_name)
+        VALUES ('tenant-sec-check-b', 'an-sec-1', 'region', NULL, 'all', 'B区公告', '正文', 'e1', '教体局')
+      `);
       await rlsClient.query(`
         INSERT INTO app_runtime.appointment_slots
           (tenant_id, id, school_id, counselor_id, counselor_name, slot_date, slot_time, place, available)
@@ -494,6 +548,13 @@ async function expectPgDenied(fn, label) {
       assert.equal((await rlsClient.query(`UPDATE app_runtime.home_school_notes SET read_at = now() WHERE id = 'no-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE home_school_notes 必须为 0 行');
       assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.home_school_note_replies WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT home_school_note_replies 必须为 0 行');
       assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.class_pushes WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT class_pushes 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.institutions WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT institutions 必须为 0 行');
+      assert.equal((await rlsClient.query(`UPDATE app_runtime.institutions SET status = 'rejected' WHERE id = 'in-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE institutions 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.institution_review_logs WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT institution_review_logs 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.roster_import_batches WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT roster_import_batches 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.announcements WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT announcements 必须为 0 行');
+      assert.equal((await rlsClient.query(`UPDATE app_runtime.announcements SET title = 'tamper' WHERE id = 'an-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE announcements 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM iam.tenant WHERE id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT iam.tenant 必须为 0 行');
       assert.equal((await rlsClient.query(`UPDATE app_runtime.contents SET status = 'offline' WHERE id = 'ct-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE contents 必须为 0 行');
       assert.equal((await rlsClient.query(`DELETE FROM app_runtime.content_favorites WHERE content_id = 'ct-sec-1'`)).rowCount, 0, '跨租户 DELETE content_favorites 必须为 0 行');
       assert.equal((await rlsClient.query(`UPDATE app_runtime.cases SET status = 'dismissed' WHERE id = 'ca-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE cases 必须为 0 行');
@@ -555,6 +616,14 @@ async function expectPgDenied(fn, label) {
     await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.home_school_note_replies`), 'DELETE app_runtime.home_school_note_replies');
     await expectPgDenied(() => appPool.query(`UPDATE app_runtime.class_pushes SET teacher_name = 'tamper'`), 'UPDATE app_runtime.class_pushes');
     await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.class_pushes`), 'DELETE app_runtime.class_pushes');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.institutions`), 'DELETE app_runtime.institutions');
+    await expectPgDenied(() => appPool.query(`UPDATE app_runtime.institution_review_logs SET approve = false`), 'UPDATE app_runtime.institution_review_logs');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.institution_review_logs`), 'DELETE app_runtime.institution_review_logs');
+    await expectPgDenied(() => appPool.query(`UPDATE app_runtime.roster_import_batches SET imported_count = 0`), 'UPDATE app_runtime.roster_import_batches');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.roster_import_batches`), 'DELETE app_runtime.roster_import_batches');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.announcements`), 'DELETE app_runtime.announcements');
+    await expectPgDenied(() => appPool.query(`INSERT INTO iam.tenant (id, type, name, status) VALUES ('tamper-tn', 'school', 'Tamper', 'active')`), 'INSERT iam.tenant');
+    await expectPgDenied(() => appPool.query(`UPDATE iam.tenant SET name = 'tamper'`), 'UPDATE iam.tenant');
     await expectPgDenied(
       () => appPool.query(`INSERT INTO cnt.content_source (name, canonical_url, source_kind) VALUES ('tamper', 'https://tamper.invalid/', 'manual')`),
       'INSERT cnt.content_source',

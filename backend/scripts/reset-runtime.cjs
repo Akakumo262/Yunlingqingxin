@@ -88,6 +88,10 @@ const pool = new Pool({ connectionString: url });
       app_runtime.home_school_notes,
       app_runtime.home_school_note_replies,
       app_runtime.class_pushes,
+      app_runtime.institutions,
+      app_runtime.institution_review_logs,
+      app_runtime.roster_import_batches,
+      app_runtime.announcements,
       app_runtime.notifications,
       app_runtime.guardian_task_progress,
       app_runtime.tenant_registry,
@@ -98,11 +102,35 @@ const pool = new Pool({ connectionString: url });
 
     await client.query('BEGIN');
     const tid = 'tenant-demo';
+    const tenantSeeds = [
+      ['tn1', 'education', '演示市教育体育局', 'active', 3460, '2026-11-01', 1],
+      ['tn2', 'school', '云岭演示中学', 'active', 1180, '2026-11-02', 2],
+      ['tn3', 'school', '演示第二中学', 'active', 1024, '2026-11-02', 3],
+      ['tn4', 'committee', '共青团演示市委', 'active', 0, '2026-11-05', 4],
+      ['tn5', 'school', '演示乡镇中学', 'pending', 8, '2026-11-10', 5],
+    ];
+    for (const [tnId, tnType, tnName, tnStatus, tnCount, tnOpened, tnSort] of tenantSeeds) {
+      await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [tnId]);
+      await client.query(`INSERT INTO app_runtime.tenant_registry (tenant_code) VALUES ($1) ON CONFLICT (tenant_code) DO NOTHING`, [tnId]);
+      await client.query(
+        `INSERT INTO iam.tenant (id, type, name, status, student_count, opened_at, sort_order)
+         VALUES ($1, $2, $3, $4, $5, $6::date, $7)
+         ON CONFLICT (id) DO UPDATE SET
+           type = EXCLUDED.type, name = EXCLUDED.name, status = EXCLUDED.status,
+           student_count = EXCLUDED.student_count, opened_at = EXCLUDED.opened_at, sort_order = EXCLUDED.sort_order`,
+        [tnId, tnType, tnName, tnStatus, tnCount, tnOpened, tnSort],
+      );
+    }
+
     await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [tid]);
     await client.query(`INSERT INTO app_runtime.tenant_registry (tenant_code) VALUES ($1) ON CONFLICT (tenant_code) DO NOTHING`, [tid]);
 
     await client.query(
-      `INSERT INTO iam.tenant (id, type, name, status) VALUES ($1, 'education', '演示市教育体育局', 'active') ON CONFLICT (id) DO NOTHING`,
+      `INSERT INTO iam.tenant (id, type, name, status, student_count, opened_at, sort_order, config)
+       VALUES ($1, 'education', '演示市教育体育局', 'active', 3460, DATE '2026-11-01', 0, '{"is_workspace_root": true}'::jsonb)
+       ON CONFLICT (id) DO UPDATE SET
+         student_count = EXCLUDED.student_count, opened_at = EXCLUDED.opened_at,
+         sort_order = EXCLUDED.sort_order, config = iam.tenant.config || '{"is_workspace_root": true}'::jsonb`,
       [tid],
     );
 
@@ -140,6 +168,8 @@ const pool = new Pool({ connectionString: url });
       ['o-s4', 'school', 'o-b', '演示乡镇中学', 'YL2026-S4', 8, true, 9],
       ['c2', 'class', 'o-s2', '八年级（4）班', null, 35, false, 10],
       ['c-os4-1', 'class', 'o-s4', '八年级（1）班', null, 8, false, 11],
+      ['c-os2-1', 'class', 'o-s2', '七年级（1）班', null, 12, false, 12],
+      ['c-os3-1', 'class', 'o-s3', '九年级（2）班', null, 12, false, 13],
     ];
     for (const [id, type, parentId, name, code, count, inTree, order] of orgSeeds) {
       await client.query(
@@ -161,12 +191,23 @@ const pool = new Pool({ connectionString: url });
         tenant_id: tid, school_name: '演示第二中学',
       },
       {
+        account: 'teacher03', id: 't7', name: '赵老师', roles: ['head_teacher'], purposes: ['PUR-01', 'PUR-02'],
+        tenant_id: tid, school_name: '演示第三中学', class_id: 'c-os3-1', class_name: '九年级（2）班',
+      },
+      {
         account: 'inst02', id: 'i2', name: '陈主任', roles: ['institution'], purposes: ['PUR-02'],
         tenant_id: tid, institution_name: '演示心理咨询中心',
       },
     ];
     for (const u of [...fixtures.USERS, ...extraUsers]) {
-      const schoolId = u.school_name === '演示第二中学' ? 'o-s2' : u.school_name ? 'o-s1' : null;
+      const schoolId =
+        u.school_name === '演示第二中学'
+          ? 'o-s2'
+          : u.school_name === '演示第三中学'
+            ? 'o-s3'
+            : u.school_name
+              ? 'o-s1'
+              : null;
       await client.query(
         `INSERT INTO app_runtime.directory_users
            (tenant_id, id, account, name, roles, purposes, school_id, school_name, class_id, class_name, student_id, nickname, institution_name, status)
@@ -216,6 +257,24 @@ const pool = new Pool({ connectionString: url });
            (tenant_id, id, school_id, school_code, class_id, class_name, name, nickname, sno_last4, sno_hmac, guardian_phone_hmac, status)
          VALUES ($1, $2, 'o-s4', 'YL2026-S4', 'c-os4-1', '八年级（1）班', $3, $4, $5, $6, $7, 'active')`,
         [tid, sid, `乡镇生${j + 1}`, `山风${j + 1}`, snoLast4, hmacLookup(tid, 'sno', fullSno), hmacLookup(tid, 'guardian_phone', guardianPhone)],
+      );
+    }
+    for (let k = 0; k < 12; k += 1) {
+      const sid2 = `s-os2-${k + 1}`;
+      const sno2 = String(2001 + k);
+      await client.query(
+        `INSERT INTO app_runtime.directory_students
+           (tenant_id, id, school_id, school_code, class_id, class_name, name, nickname, sno_last4, sno_hmac, guardian_phone_hmac, status)
+         VALUES ($1, $2, 'o-s2', 'YL2026-S2', 'c-os2-1', '七年级（1）班', $3, $4, $5, $6, $7, 'active')`,
+        [tid, sid2, `二中生${k + 1}`, `松涛${k + 1}`, sno2, hmacLookup(tid, 'sno', `G530422${sno2}`), hmacLookup(tid, 'guardian_phone', `1370000${sno2}`)],
+      );
+      const sid3 = `s-os3-${k + 1}`;
+      const sno3 = String(3001 + k);
+      await client.query(
+        `INSERT INTO app_runtime.directory_students
+           (tenant_id, id, school_id, school_code, class_id, class_name, name, nickname, sno_last4, sno_hmac, guardian_phone_hmac, status)
+         VALUES ($1, $2, 'o-s3', 'YL2026-S3', 'c-os3-1', '九年级（2）班', $3, $4, $5, $6, $7, 'active')`,
+        [tid, sid3, `三中生${k + 1}`, `云杉${k + 1}`, sno3, hmacLookup(tid, 'sno', `G530433${sno3}`), hmacLookup(tid, 'guardian_phone', `1360000${sno3}`)],
       );
     }
 
@@ -963,8 +1022,98 @@ const pool = new Pool({ connectionString: url });
       [tid, fixtures.CLASS_ID, new Date(now - 1 * DAY).toISOString()],
     );
 
+    // 16. Seed Stage 10 Multi-School Check-ins (including o-s4 <10 cohort to prove active K-anonymity suppression), Institutions & Announcements
+    for (let k = 1; k <= 6; k += 1) {
+      await client.query(
+        `INSERT INTO app_runtime.check_ins (id, tenant_id, account, student_id, mood, created_at, key_version)
+         VALUES ($1, $2, $3, $4, 'good', $5::timestamptz, 1)
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
+        [`ci-seed-os2-${k}`, tid, `seed-os2-${k}`, `s-os2-${k}`, new Date(now - 2 * DAY).toISOString()],
+      );
+    }
+    for (let k = 1; k <= 5; k += 1) {
+      await client.query(
+        `INSERT INTO app_runtime.check_ins (id, tenant_id, account, student_id, mood, created_at, key_version)
+         VALUES ($1, $2, $3, $4, 'okay', $5::timestamptz, 1)
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
+        [`ci-seed-os3-${k}`, tid, `seed-os3-${k}`, `s-os3-${k}`, new Date(now - 3 * DAY).toISOString()],
+      );
+    }
+    for (let k = 1; k <= 3; k += 1) {
+      await client.query(
+        `INSERT INTO app_runtime.check_ins (id, tenant_id, account, student_id, mood, created_at, key_version)
+         VALUES ($1, $2, $3, $4, 'good', $5::timestamptz, 1)
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
+        [`ci-seed-os4-${k}`, tid, `seed-os4-${k}`, `s-os4-${k}`, new Date(now - 2 * DAY).toISOString()],
+      );
+    }
+
+    for (let idx = 0; idx < fixtures.INSTITUTIONS.length; idx += 1) {
+      const inst = fixtures.INSTITUTIONS[idx];
+      const hasQual = Boolean(inst.license_no || inst.contact_name);
+      const qualEnc = hasQual
+        ? encryptEnvelope(
+            'gov_org_region',
+            JSON.stringify({ license_no: inst.license_no ?? null, contact_name: inst.contact_name ?? null }),
+            {
+              tenantId: tid,
+              table: 'app_runtime.institutions',
+              recordId: inst.id,
+              subjectId: inst.id,
+              field: 'qualification',
+            },
+          )
+        : null;
+      const phoneHmac = hasQual ? hmacLookup(tid, 'institution_contact_phone', `1388800000${idx + 1}`) : null;
+      await client.query(
+        `INSERT INTO app_runtime.institutions
+           (tenant_id, id, type, name, intro, services, district, status,
+            qualification_ciphertext, qualification_iv, qualification_tag, contact_phone_hmac,
+            key_version, version, sort_order, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, $12, 1, 1, $13, $14::timestamptz, $14::timestamptz)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           type = EXCLUDED.type, name = EXCLUDED.name, intro = EXCLUDED.intro,
+           services = EXCLUDED.services, district = EXCLUDED.district, status = EXCLUDED.status,
+           qualification_ciphertext = EXCLUDED.qualification_ciphertext,
+           qualification_iv = EXCLUDED.qualification_iv, qualification_tag = EXCLUDED.qualification_tag,
+           contact_phone_hmac = EXCLUDED.contact_phone_hmac,
+           key_version = 1, version = 1, reviewed_by = NULL, reviewed_at = NULL, review_reason = NULL,
+           sort_order = EXCLUDED.sort_order`,
+        [
+          tid,
+          inst.id,
+          inst.type,
+          inst.name,
+          inst.intro,
+          inst.services ?? [],
+          inst.district,
+          inst.status,
+          qualEnc?.ciphertext ?? null,
+          qualEnc?.iv ?? null,
+          qualEnc?.tag ?? null,
+          phoneHmac,
+          idx + 1,
+          new Date(now - (10 - idx) * DAY).toISOString(),
+        ],
+      );
+    }
+
+    for (const an of fixtures.ANNOUNCEMENTS) {
+      const pubAt = new Date(now - an.daysAgo * DAY).toISOString();
+      await client.query(
+        `INSERT INTO app_runtime.announcements
+           (tenant_id, id, scope, school_id, audience, title, body, author_id, author_name, published_at, created_at)
+         VALUES ($1, $2, 'region', NULL, $3, $4, $5, NULL, $6, $7::timestamptz, $7::timestamptz)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           scope = 'region', school_id = NULL, audience = EXCLUDED.audience,
+           title = EXCLUDED.title, body = EXCLUDED.body, author_name = EXCLUDED.author_name,
+           published_at = EXCLUDED.published_at`,
+        [tid, an.id, an.audience, an.title, an.body, an.author, pubAt],
+      );
+    }
+
     await client.query('COMMIT');
-    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办、观察、个案转介、内容生涯、成长圈、计划活动与协同回访）');
+    console.log('运行期全表已清空并重灌权威演示种子（多租户、机构、名册、公告、通知、护照、打卡、测评样本、安全规则、督办、观察、个案转介、内容生涯、成长圈、计划活动与协同回访）');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;

@@ -45,6 +45,8 @@ import { PlansActivitiesRepository } from '../modules/plans-activities/plans-act
 import { PlansActivitiesService } from '../modules/plans-activities/plans-activities.service';
 import { CollabFollowupRepository } from '../modules/collab-followup/collab-followup.repository';
 import { CollabFollowupService } from '../modules/collab-followup/collab-followup.service';
+import { GovOrgRegionRepository } from '../modules/gov-org-region/gov-org-region.repository';
+import { GovOrgRegionService } from '../modules/gov-org-region/gov-org-region.service';
 
 type JsonRecord = Record<string, unknown>;
 export type RuntimeRequest = {
@@ -171,6 +173,19 @@ const COLLAB_FOLLOWUP_ROUTES = new Set<RouteName>([
   'classPushList',
   'followUps',
 ]);
+const GOV_ORG_REGION_ROUTES = new Set<RouteName>([
+  'institutionList',
+  'institutionApply',
+  'institutionApplications',
+  'institutionReview',
+  'regionReport',
+  'regionDocument',
+  'tenantList',
+  'rosterPreview',
+  'rosterCommit',
+  'announcementList',
+  'announcementCreate',
+]);
 const SENSITIVE_READS = new Set<RouteName>([
   'alertList',
   'classBoard',
@@ -210,6 +225,7 @@ export class RuntimeService implements OnModuleDestroy {
   public readonly growthCirclesService: GrowthCirclesService;
   public readonly plansActivitiesService: PlansActivitiesService;
   public readonly collabFollowupService: CollabFollowupService;
+  public readonly govOrgRegionService: GovOrgRegionService;
 
   private readonly seenMockNoticeIds = new Set<string>();
   private readonly breakGlassGrants = new Map<
@@ -247,6 +263,19 @@ export class RuntimeService implements OnModuleDestroy {
     const contentCareerRepo = new ContentCareerRepository(this.pool);
     const plansActivitiesRepo = new PlansActivitiesRepository(this.pool, this.crypto);
     const collabFollowupRepo = new CollabFollowupRepository(this.pool, this.crypto);
+    const govOrgRegionRepo = new GovOrgRegionRepository(
+      this.pool,
+      this.crypto,
+      this.directory,
+      (tid, acc, pwd) => identityRepo.credential({ tenantId: tid }, acc, pwd),
+    );
+
+    this.govOrgRegionService = new GovOrgRegionService(govOrgRegionRepo, this.audit, {
+      directory: this.directory,
+      notifications: this.notifications,
+      getGuardianChildren: (ctx, acc) => identityRepo.getGuardianChildren(ctx, acc),
+      guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
+    });
 
     this.plansActivitiesService = new PlansActivitiesService(plansActivitiesRepo, this.audit, {
       directory: this.directory,
@@ -323,15 +352,7 @@ export class RuntimeService implements OnModuleDestroy {
         this.safetyAlertsService.markAlertConverted(ctx, alertId, studentId, caseId),
       guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
       recordSensitiveAccess: (acc, sid, opts) => this.identityDailyService.recordSensitive(acc, 'caseGet', sid, opts),
-      resolveApprovedInstitution: async (_ctx, instId) => {
-        const seedHit = fixtures.INSTITUTIONS.find((i) => i.id === instId && i.status === 'approved');
-        if (seedHit) return { id: seedHit.id, name: seedHit.name };
-        const mockList = this.mock.call('institutionList', { token: 'mock.psy01' });
-        const dyn = Array.isArray(mockList.body)
-          ? (mockList.body as JsonRecord[]).find((i) => i.id === instId && i.status === 'approved')
-          : null;
-        return dyn ? { id: String(dyn.id), name: String(dyn.name) } : null;
-      },
+      resolveApprovedInstitution: (ctx, instId) => this.govOrgRegionService.findApprovedInstitution(ctx, instId),
       hasBreakGlass: (ctx, caseId, userId) => this.hasActiveBreakGlass(ctx, caseId, userId),
     });
 
@@ -509,7 +530,11 @@ export class RuntimeService implements OnModuleDestroy {
         !hasRole &&
         name === 'appointmentCancel' &&
         found.roles.includes('psychologist' as Role);
-      if (!hasRole && !hasLeaderBreakGlass && !hasPsyAppointmentCancel) {
+      const hasLeaderRosterAccess =
+        !hasRole &&
+        (name === 'rosterPreview' || name === 'rosterCommit') &&
+        found.roles.includes('school_leader' as Role);
+      if (!hasRole && !hasLeaderBreakGlass && !hasPsyAppointmentCancel && !hasLeaderRosterAccess) {
         await this.audit.recordPersistent(
           {
             actorId: found.id,
@@ -746,6 +771,21 @@ export class RuntimeService implements OnModuleDestroy {
     // 7.10 阶段九：心理预约 + 家校沟通单 + 班级推送与跟进回访独立仓储（11 路由，停止向 app_runtime.events 冗余双写）
     if (COLLAB_FOLLOWUP_ROUTES.has(name)) {
       const response = await this.collabFollowupService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
+        account,
+        tenantId,
+      );
+      return {
+        status: response.status,
+        body: response.body,
+        contentType: response.status >= 400 ? 'application/problem+json' : undefined,
+      };
+    }
+
+    // 7.11 阶段十：协作机构准入 + 区域看板/报告 + 多租户 + 名册导入 + 公告独立仓储（11 路由，停止向 app_runtime.events 冗余双写）
+    if (GOV_ORG_REGION_ROUTES.has(name)) {
+      const response = await this.govOrgRegionService.handle(
         name,
         { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
         account,
