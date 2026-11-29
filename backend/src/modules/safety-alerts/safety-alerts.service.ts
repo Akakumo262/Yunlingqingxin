@@ -257,6 +257,7 @@ export class SafetyAlertsService implements OnModuleDestroy {
     studentId: string,
     ruleId: 'rr2' | 'rr3' | 'rr4' | 'rr5',
     reasonText: string,
+    options?: { levelOverride?: SupportLevel },
   ): Promise<AlertRow | null> {
     if (!studentId) return null;
     const rule = await this.repo.findRule(ctx, ruleId);
@@ -265,7 +266,8 @@ export class SafetyAlertsService implements OnModuleDestroy {
       const recent = await this.repo.hasRecentRuleAlert(ctx, studentId, 'check_in_rule', 7 * DAY);
       if (recent) return null;
     }
-    const urgent = rule.level === 'L3';
+    const effectiveLevel = options?.levelOverride ?? rule.level;
+    const urgent = effectiveLevel === 'L3';
     const signal = await this.repo.createSignal(ctx, {
       studentId,
       source: rule.source,
@@ -276,7 +278,7 @@ export class SafetyAlertsService implements OnModuleDestroy {
       studentId,
       source: rule.source,
       ruleId: rule.id,
-      level: rule.level,
+      level: effectiveLevel,
       reason: reasonText,
       dueAt: new Date(Date.now() + (urgent ? 15 : 24 * 60) * 60 * 1000).toISOString(),
     });

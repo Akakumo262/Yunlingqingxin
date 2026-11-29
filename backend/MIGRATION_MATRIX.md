@@ -47,13 +47,13 @@
 | 41 | CoreRoutes | contentReviewQueue | GET | `/content-reviews` | independent_pg_repo | M6-content-career 独立仓储 |
 | 42 | CoreRoutes | contentReview | POST | `/contents/:id/review` | independent_pg_repo | M6-content-career 独立仓储 |
 | 43 | CoreRoutes | careerCards | GET | `/career-cards` | independent_pg_repo | M6-content-career 独立仓储 |
-| 44 | CoreRoutes | aiChat | POST | `/ai/chat` | mock_fallback | M2+ 分模块迁移 |
-| 45 | CoreRoutes | circleList | GET | `/circles` | mock_fallback | M2+ 分模块迁移 |
-| 46 | CoreRoutes | postList | GET | `/circles/:id/posts` | mock_fallback | M2+ 分模块迁移 |
-| 47 | CoreRoutes | postCreate | POST | `/circles/:id/posts` | mock_fallback | M2+ 分模块迁移 |
-| 48 | CoreRoutes | postReport | POST | `/posts/:id/report` | mock_fallback | M2+ 分模块迁移 |
-| 49 | CoreRoutes | moderationQueue | GET | `/moderation/posts` | mock_fallback | M2+ 分模块迁移 |
-| 50 | CoreRoutes | postModerate | POST | `/posts/:id/moderate` | mock_fallback | M2+ 分模块迁移 |
+| 44 | CoreRoutes | aiChat | POST | `/ai/chat` | independent_pg_repo | M7-ai-companion 独立仓储 |
+| 45 | CoreRoutes | circleList | GET | `/circles` | independent_pg_repo | M7-growth-circles 独立仓储 |
+| 46 | CoreRoutes | postList | GET | `/circles/:id/posts` | independent_pg_repo | M7-growth-circles 独立仓储 |
+| 47 | CoreRoutes | postCreate | POST | `/circles/:id/posts` | independent_pg_repo | M7-growth-circles 独立仓储 |
+| 48 | CoreRoutes | postReport | POST | `/posts/:id/report` | independent_pg_repo | M7-growth-circles 独立仓储 |
+| 49 | CoreRoutes | moderationQueue | GET | `/moderation/posts` | independent_pg_repo | M7-growth-circles 独立仓储 |
+| 50 | CoreRoutes | postModerate | POST | `/posts/:id/moderate` | independent_pg_repo | M7-growth-circles 独立仓储 |
 | 51 | CoreRoutes | institutionList | GET | `/institutions` | mock_fallback | M2+ 分模块迁移 |
 | 52 | CoreRoutes | institutionApply | POST | `/institutions/applications` | mock_fallback | M2+ 分模块迁移 |
 | 53 | CoreRoutes | institutionApplications | GET | `/institutions/applications` | mock_fallback | M2+ 分模块迁移 |
@@ -121,10 +121,10 @@
 | 115 | MoreRoutes | systemHealth | GET | `/admin/health` | mock_fallback | M2+ 分模块迁移 |
 | 116 | MoreRoutes | helpFaqs | GET | `/help/faqs` | mock_fallback | M2+ 分模块迁移 |
 | 117 | MoreRoutes | feedbackCreate | POST | `/feedback` | mock_fallback | M2+ 分模块迁移 |
-| 118 | MoreRoutes | postLike | POST | `/posts/:id/like` | mock_fallback | M2+ 分模块迁移 |
+| 118 | MoreRoutes | postLike | POST | `/posts/:id/like` | independent_pg_repo | M7-growth-circles 独立仓储 |
 
 ## 汇总
 
-- independent_pg_repo: 65
+- independent_pg_repo: 73
 - partial_pg: 0
-- mock_fallback: 53
+- mock_fallback: 45

@@ -17,6 +17,9 @@
     "test:safety-alerts": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/safety-alerts/safety-alerts.service.spec.js",
     "test:cases-referrals": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/cases-referrals/cases-referrals.service.spec.js",
     "test:content-career": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/content-career/content-career.service.spec.js",
+    "test:ai-companion": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/ai-companion/ai-companion.service.spec.js",
+    "test:growth-circles": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/growth-circles/growth-circles.service.spec.js",
+    "test:ai-circles": "npm.cmd run test:ai-companion && npm.cmd run test:growth-circles",
     "test:redteam": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/common/redteam-regression.spec.js"
   },
   "dependencies": {

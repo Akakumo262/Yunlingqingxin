@@ -69,6 +69,13 @@ const pool = new Pool({ connectionString: url });
       app_runtime.content_favorites,
       app_runtime.content_completions,
       app_runtime.content_feedbacks,
+      app_runtime.ai_sessions,
+      app_runtime.ai_messages,
+      app_runtime.circles,
+      app_runtime.circle_posts,
+      app_runtime.circle_post_likes,
+      app_runtime.circle_post_reports,
+      app_runtime.circle_moderation_logs,
       app_runtime.notifications,
       app_runtime.guardian_task_progress,
       app_runtime.tenant_registry,
@@ -541,8 +548,107 @@ const pool = new Pool({ connectionString: url });
       );
     }
 
+    // 12. Seed Growth Circles & Initial Posts (preserve cnt.content_source & cnt.content_discovery untouched)
+    for (let idx = 0; idx < fixtures.CIRCLES.length; idx += 1) {
+      const cr = fixtures.CIRCLES[idx];
+      const classId = cr.type === 'class' ? fixtures.CLASS_ID : null;
+      await client.query(
+        `INSERT INTO app_runtime.circles
+           (tenant_id, id, type, name, intro, class_id, member_count, rules, sort_order)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text[], $9)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           type = EXCLUDED.type, name = EXCLUDED.name, intro = EXCLUDED.intro,
+           class_id = EXCLUDED.class_id, member_count = EXCLUDED.member_count,
+           rules = EXCLUDED.rules, sort_order = EXCLUDED.sort_order`,
+        [tid, cr.id, cr.type, cr.name, cr.intro, classId, cr.member_count, cr.rules ?? [], idx + 1],
+      );
+    }
+
+    const resolvePostAuthor = (who) => {
+      if (typeof who === 'number') {
+        return {
+          id: `s${who + 1}`,
+          nickname: fixtures.NICKNAMES[who] ?? `同学${who + 1}`,
+          seed: who,
+          teacher: false,
+        };
+      }
+      const staff = fixtures.STAFF_AUTHORS[who] ?? { name: String(who), seed: 0 };
+      return { id: String(who), nickname: staff.name, seed: staff.seed, teacher: true };
+    };
+
+    for (let i = 0; i < fixtures.POSTS.length; i += 1) {
+      const [circleId, who, content, hoursAgo, replies] = fixtures.POSTS[i];
+      const author = resolvePostAuthor(who);
+      const pid = `p${i + 1}`;
+      const createdAt = new Date(now - hoursAgo * HOUR).toISOString();
+      const baseLikes = (i * 7 + 3) % 23;
+      await client.query(
+        `INSERT INTO app_runtime.circle_posts
+           (tenant_id, id, circle_id, parent_id, author_id, nickname, avatar_seed, is_teacher,
+            content, status, moderation_why, report_reason, likes_count, version, created_at, updated_at)
+         VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, 'published', NULL, NULL, $9, 1, $10::timestamptz, $10::timestamptz)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           circle_id = EXCLUDED.circle_id, parent_id = NULL, author_id = EXCLUDED.author_id,
+           nickname = EXCLUDED.nickname, avatar_seed = EXCLUDED.avatar_seed, is_teacher = EXCLUDED.is_teacher,
+           content = EXCLUDED.content, status = 'published', moderation_why = NULL, report_reason = NULL,
+           likes_count = EXCLUDED.likes_count, version = 1, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
+        [tid, pid, circleId, author.id, author.nickname, author.seed, author.teacher, content, baseLikes, createdAt],
+      );
+      const replyList = replies ?? [];
+      for (let j = 0; j < replyList.length; j += 1) {
+        const [rWho, rText] = replyList[j];
+        const rAuthor = resolvePostAuthor(rWho);
+        const rid = `${pid}r${j + 1}`;
+        const replyAt = new Date(now - hoursAgo * HOUR + (j + 1) * 25 * MIN).toISOString();
+        await client.query(
+          `INSERT INTO app_runtime.circle_posts
+             (tenant_id, id, circle_id, parent_id, author_id, nickname, avatar_seed, is_teacher,
+              content, status, moderation_why, report_reason, likes_count, version, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'published', NULL, NULL, 0, 1, $10::timestamptz, $10::timestamptz)
+           ON CONFLICT (tenant_id, id) DO UPDATE SET
+             circle_id = EXCLUDED.circle_id, parent_id = EXCLUDED.parent_id, author_id = EXCLUDED.author_id,
+             nickname = EXCLUDED.nickname, avatar_seed = EXCLUDED.avatar_seed, is_teacher = EXCLUDED.is_teacher,
+             content = EXCLUDED.content, status = 'published', moderation_why = NULL, report_reason = NULL,
+             likes_count = 0, version = 1, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
+          [tid, rid, circleId, pid, rAuthor.id, rAuthor.nickname, rAuthor.seed, rAuthor.teacher, rText, replyAt],
+        );
+      }
+    }
+
+    const pm1At = new Date(now - 50 * MIN).toISOString();
+    const pm2At = new Date(now - 90 * MIN).toISOString();
+    await client.query(
+      `INSERT INTO app_runtime.circle_posts
+         (tenant_id, id, circle_id, parent_id, author_id, nickname, avatar_seed, is_teacher,
+          content, status, moderation_why, report_reason, likes_count, version, created_at, updated_at)
+       VALUES ($1, 'pm1', 'cr2', NULL, 's10', $2, 9, false,
+               '我整理了一份物理公式小抄，想要的同学可以在这里说一声。', 'pending_review', 'new_user', NULL, 0, 1, $3::timestamptz, $3::timestamptz)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET
+         status = 'pending_review', moderation_why = 'new_user', report_reason = NULL,
+         likes_count = 0, version = 1, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
+      [tid, fixtures.NICKNAMES[9] ?? '同学10', pm1At],
+    );
+    await client.query(
+      `INSERT INTO app_runtime.circle_posts
+         (tenant_id, id, circle_id, parent_id, author_id, nickname, avatar_seed, is_teacher,
+          content, status, moderation_why, report_reason, likes_count, version, created_at, updated_at)
+       VALUES ($1, 'pm2', 'cr2', NULL, 's11', $2, 10, false,
+               '某某班那个谁真的很讨厌，大家别理他。', 'published', 'reported', 'bullying', 0, 1, $3::timestamptz, $3::timestamptz)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET
+         status = 'published', moderation_why = 'reported', report_reason = 'bullying',
+         likes_count = 0, version = 1, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
+      [tid, fixtures.NICKNAMES[10] ?? '同学11', pm2At],
+    );
+    await client.query(
+      `INSERT INTO app_runtime.circle_post_reports (tenant_id, id, post_id, reporter_id, reason, created_at)
+       VALUES ($1, 'cpr-seed-pm2', 'pm2', 's3', 'bullying', $2::timestamptz)
+       ON CONFLICT (tenant_id, id) DO NOTHING`,
+      [tid, pm2At],
+    );
+
     await client.query('COMMIT');
-    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办、个案转介与内容生涯）');
+    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办、个案转介、内容生涯与成长圈）');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;
