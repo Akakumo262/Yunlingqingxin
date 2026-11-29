@@ -112,6 +112,12 @@ async function expectPgDenied(fn, label) {
       'app_runtime.institution_review_logs',
       'app_runtime.roster_import_batches',
       'app_runtime.announcements',
+      'app_runtime.export_requests',
+      'app_runtime.export_approval_logs',
+      'app_runtime.access_grants',
+      'app_runtime.access_grant_review_logs',
+      'app_runtime.help_faqs',
+      'app_runtime.user_feedbacks',
       'app_runtime.directory_orgs',
       'app_runtime.directory_users',
       'app_runtime.directory_students',
@@ -170,6 +176,12 @@ async function expectPgDenied(fn, label) {
       'institution_review_logs',
       'roster_import_batches',
       'announcements',
+      'export_requests',
+      'export_approval_logs',
+      'access_grants',
+      'access_grant_review_logs',
+      'help_faqs',
+      'user_feedbacks',
     ]) {
       const pkRes = await ownerPool.query(`
         SELECT array_agg(a.attname::text ORDER BY u.ord) AS cols
@@ -234,6 +246,10 @@ async function expectPgDenied(fn, label) {
           OR (table_name = 'home_school_note_replies' AND column_name IN ('body', 'text', 'content', 'reply', 'message', 'note'))
           OR (table_name = 'institutions' AND column_name IN ('license_no', 'contact_name', 'contact_phone', 'phone'))
           OR (table_name = 'roster_import_batches' AND column_name IN ('sno', 'phone', 'guardian_phone', 'raw_rows'))
+          OR (table_name = 'export_requests' AND column_name IN ('reason', 'text', 'content', 'note'))
+          OR (table_name = 'access_grants' AND column_name IN ('reason', 'text', 'content', 'note'))
+          OR (table_name = 'access_grant_review_logs' AND column_name IN ('note', 'reason', 'text', 'content'))
+          OR (table_name = 'user_feedbacks' AND column_name IN ('content', 'text', 'body', 'message', 'note'))
         )
     `);
     assert.equal(forbiddenPlainCols.rowCount, 0, `发现未清除的敏感明文列：${JSON.stringify(forbiddenPlainCols.rows)}`);
@@ -266,6 +282,12 @@ async function expectPgDenied(fn, label) {
       assert.equal((await bareClient.query(`SELECT * FROM app_runtime.institution_review_logs`)).rowCount, 0, '无 GUC 裸查 institution_review_logs 必须返回 0 行');
       assert.equal((await bareClient.query(`SELECT * FROM app_runtime.roster_import_batches`)).rowCount, 0, '无 GUC 裸查 roster_import_batches 必须返回 0 行');
       assert.equal((await bareClient.query(`SELECT * FROM app_runtime.announcements`)).rowCount, 0, '无 GUC 裸查 announcements 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.export_requests`)).rowCount, 0, '无 GUC 裸查 export_requests 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.export_approval_logs`)).rowCount, 0, '无 GUC 裸查 export_approval_logs 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.access_grants`)).rowCount, 0, '无 GUC 裸查 access_grants 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.access_grant_review_logs`)).rowCount, 0, '无 GUC 裸查 access_grant_review_logs 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.help_faqs`)).rowCount, 0, '无 GUC 裸查 help_faqs 必须返回 0 行');
+      assert.equal((await bareClient.query(`SELECT * FROM app_runtime.user_feedbacks`)).rowCount, 0, '无 GUC 裸查 user_feedbacks 必须返回 0 行');
       assert.equal((await bareClient.query(`SELECT * FROM iam.tenant`)).rowCount, 0, '无 GUC 裸查 iam.tenant 必须返回 0 行');
     } finally {
       bareClient.release();
@@ -427,9 +449,69 @@ async function expectPgDenied(fn, label) {
           (tenant_id, id, scope, school_id, audience, title, body, author_id, author_name)
         VALUES ('tenant-sec-check-a', 'an-sec-1', 'school', 'o-s1', 'all', 'A校公告', '正文', 't3', '杨校长')
       `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.export_requests
+          (tenant_id, id, scope, school_id, requester_id, requester_account, requester_name, requester_role, reason_ciphertext, reason_iv, reason_tag, status, watermark)
+        VALUES ('tenant-sec-check-a', 'ex-sec-1', 'class_report', 'o-s1', 't1', 'teacher01', '李老师', 'head_teacher', 'c', 'i', 't', 'pending', '李老师 · 待批准')
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.export_approval_logs
+          (tenant_id, id, export_id, requester_id, approver_id, approver_role, approver_name, approve, from_status, to_status, prev_version, new_version)
+        VALUES ('tenant-sec-check-a', 'eal-sec-1', 'ex-sec-1', 't1', 't3', 'school_leader', '杨校长', true, 'pending', 'approved', 1, 2)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.access_grants
+          (tenant_id, id, case_id, case_no, student_id, school_id, grantee_user_id, grantee_account, grantee_name, grantee_role, purpose, reason_ciphertext, reason_iv, reason_tag, status, expires_at)
+        VALUES ('tenant-sec-check-a', 'ag-sec-1', 'ca-sec-1', 'YL-2026-9901', 's1', 'o-s1', 't2', 'psy01', '周老师', 'psychologist', 'PUR-02', 'c', 'i', 't', 'active', now() + interval '1 hour')
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.access_grant_review_logs
+          (tenant_id, id, grant_id, case_id, grantee_user_id, reviewer_id, reviewer_role, reviewer_name, decision, from_status, to_status, prev_version, new_version)
+        VALUES ('tenant-sec-check-a', 'agrl-sec-1', 'ag-sec-1', 'ca-sec-1', 't2', 'a1', 'auditor', '审计员', 'approve', 'active', 'approved', 1, 2)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.help_faqs
+          (tenant_id, id, display_id, audience, group_name, question, answer, sort_order)
+        VALUES ('tenant-sec-check-a', 'faq-sec-1', 'faq1', 'student', '关于记录', 'A问', 'A答', 1)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.user_feedbacks
+          (tenant_id, id, user_id, user_role, kind, content_ciphertext, content_iv, content_tag)
+        VALUES ('tenant-sec-check-a', 'fb-sec-1', 's1', 'student', 'idea', 'c', 'i', 't')
+      `);
 
       await rlsClient.query(`SELECT set_config('app.tenant_id', 'tenant-sec-check-b', true)`);
       // 跨租户同 ID 写入不冲突
+      await rlsClient.query(`
+        INSERT INTO app_runtime.export_requests
+          (tenant_id, id, scope, school_id, requester_id, requester_account, requester_name, requester_role, reason_ciphertext, reason_iv, reason_tag, status, watermark)
+        VALUES ('tenant-sec-check-b', 'ex-sec-1', 'class_report', 'o-s1', 't1', 'teacher01', '李老师', 'head_teacher', 'c', 'i', 't', 'pending', '李老师 · 待批准')
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.export_approval_logs
+          (tenant_id, id, export_id, requester_id, approver_id, approver_role, approver_name, approve, from_status, to_status, prev_version, new_version)
+        VALUES ('tenant-sec-check-b', 'eal-sec-1', 'ex-sec-1', 't1', 't3', 'school_leader', '杨校长', true, 'pending', 'approved', 1, 2)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.access_grants
+          (tenant_id, id, case_id, case_no, student_id, school_id, grantee_user_id, grantee_account, grantee_name, grantee_role, purpose, reason_ciphertext, reason_iv, reason_tag, status, expires_at)
+        VALUES ('tenant-sec-check-b', 'ag-sec-1', 'ca-sec-1', 'YL-2026-9901', 's1', 'o-s1', 't2', 'psy01', '周老师', 'psychologist', 'PUR-02', 'c', 'i', 't', 'active', now() + interval '1 hour')
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.access_grant_review_logs
+          (tenant_id, id, grant_id, case_id, grantee_user_id, reviewer_id, reviewer_role, reviewer_name, decision, from_status, to_status, prev_version, new_version)
+        VALUES ('tenant-sec-check-b', 'agrl-sec-1', 'ag-sec-1', 'ca-sec-1', 't2', 'a1', 'auditor', '审计员', 'approve', 'active', 'approved', 1, 2)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.help_faqs
+          (tenant_id, id, display_id, audience, group_name, question, answer, sort_order)
+        VALUES ('tenant-sec-check-b', 'faq-sec-1', 'faq1', 'student', '关于记录', 'B问', 'B答', 1)
+      `);
+      await rlsClient.query(`
+        INSERT INTO app_runtime.user_feedbacks
+          (tenant_id, id, user_id, user_role, kind, content_ciphertext, content_iv, content_tag)
+        VALUES ('tenant-sec-check-b', 'fb-sec-1', 's1', 'student', 'idea', 'c', 'i', 't')
+      `);
       await rlsClient.query(`
         INSERT INTO app_runtime.institutions
           (tenant_id, id, type, name, intro, services, district, status)
@@ -554,6 +636,15 @@ async function expectPgDenied(fn, label) {
       assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.roster_import_batches WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT roster_import_batches 必须为 0 行');
       assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.announcements WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT announcements 必须为 0 行');
       assert.equal((await rlsClient.query(`UPDATE app_runtime.announcements SET title = 'tamper' WHERE id = 'an-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE announcements 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.export_requests WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT export_requests 必须为 0 行');
+      assert.equal((await rlsClient.query(`UPDATE app_runtime.export_requests SET status = 'approved' WHERE id = 'ex-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE export_requests 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.export_approval_logs WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT export_approval_logs 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.access_grants WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT access_grants 必须为 0 行');
+      assert.equal((await rlsClient.query(`UPDATE app_runtime.access_grants SET status = 'revoked' WHERE id = 'ag-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE access_grants 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.access_grant_review_logs WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT access_grant_review_logs 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.help_faqs WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT help_faqs 必须为 0 行');
+      assert.equal((await rlsClient.query(`UPDATE app_runtime.help_faqs SET answer = 'tamper' WHERE id = 'faq-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE help_faqs 必须为 0 行');
+      assert.equal((await rlsClient.query(`SELECT 1 FROM app_runtime.user_feedbacks WHERE tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT user_feedbacks 必须为 0 行');
       assert.equal((await rlsClient.query(`SELECT 1 FROM iam.tenant WHERE id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 SELECT iam.tenant 必须为 0 行');
       assert.equal((await rlsClient.query(`UPDATE app_runtime.contents SET status = 'offline' WHERE id = 'ct-sec-1' AND tenant_id = 'tenant-sec-check-a'`)).rowCount, 0, '跨租户 UPDATE contents 必须为 0 行');
       assert.equal((await rlsClient.query(`DELETE FROM app_runtime.content_favorites WHERE content_id = 'ct-sec-1'`)).rowCount, 0, '跨租户 DELETE content_favorites 必须为 0 行');
@@ -622,6 +713,16 @@ async function expectPgDenied(fn, label) {
     await expectPgDenied(() => appPool.query(`UPDATE app_runtime.roster_import_batches SET imported_count = 0`), 'UPDATE app_runtime.roster_import_batches');
     await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.roster_import_batches`), 'DELETE app_runtime.roster_import_batches');
     await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.announcements`), 'DELETE app_runtime.announcements');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.export_requests`), 'DELETE app_runtime.export_requests');
+    await expectPgDenied(() => appPool.query(`UPDATE app_runtime.export_approval_logs SET approve = false`), 'UPDATE app_runtime.export_approval_logs');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.export_approval_logs`), 'DELETE app_runtime.export_approval_logs');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.access_grants`), 'DELETE app_runtime.access_grants');
+    await expectPgDenied(() => appPool.query(`UPDATE app_runtime.access_grant_review_logs SET decision = 'revoke'`), 'UPDATE app_runtime.access_grant_review_logs');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.access_grant_review_logs`), 'DELETE app_runtime.access_grant_review_logs');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.help_faqs`), 'DELETE app_runtime.help_faqs');
+    await expectPgDenied(() => appPool.query(`UPDATE app_runtime.user_feedbacks SET kind = 'other'`), 'UPDATE app_runtime.user_feedbacks');
+    await expectPgDenied(() => appPool.query(`DELETE FROM app_runtime.user_feedbacks`), 'DELETE app_runtime.user_feedbacks');
+    await expectPgDenied(() => appPool.query(`SELECT * FROM app_runtime.schema_migrations LIMIT 1`), '直查 app_runtime.schema_migrations');
     await expectPgDenied(() => appPool.query(`INSERT INTO iam.tenant (id, type, name, status) VALUES ('tamper-tn', 'school', 'Tamper', 'active')`), 'INSERT iam.tenant');
     await expectPgDenied(() => appPool.query(`UPDATE iam.tenant SET name = 'tamper'`), 'UPDATE iam.tenant');
     await expectPgDenied(

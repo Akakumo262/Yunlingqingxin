@@ -209,9 +209,12 @@ export class GovOrgRegionService {
         resourceId,
         result: 'allow',
         requestId,
+      },
+      {
+        tenantId: user?.tenant_id ?? tenantId,
+        account: user?.account ?? 'public',
         ...(meta ? { detail: meta } : {}),
       },
-      { tenantId: user?.tenant_id ?? tenantId, account: user?.account ?? 'public' },
     );
   }
 
@@ -234,9 +237,12 @@ export class GovOrgRegionService {
         resourceId,
         result: 'deny',
         requestId,
+      },
+      {
+        tenantId: user.tenant_id,
+        account: user.account,
         ...(meta ? { detail: meta } : {}),
       },
-      { tenantId: user.tenant_id, account: user.account },
     );
   }
 
@@ -575,7 +581,7 @@ export class GovOrgRegionService {
         });
 
         return {
-          status: 200,
+          status: 201,
           body: projectReviewInstitution(created),
         };
       }
@@ -866,25 +872,28 @@ export class GovOrgRegionService {
           authorName: u.name,
         });
 
-        // 触发站内通知（校内公告严格限定通知本校师生/家长，绝不外溢跨校）
+        // 触发站内通知（校内公告严格限定通知本校师生/家长，预聚合监护人 ID Set 避免 N+1 查询，绝不外溢跨校）
         const allUsers = await this.directory.listAllUsers(ctx);
         const scopedStudents = await this.directory.listStudents(ctx, schoolId ? { schoolId } : {});
+        const schoolGuardianIds = new Set<string>();
+        if (
+          schoolId &&
+          this.deps.guardianUserIdsFor &&
+          (effectiveAudience === 'all' || effectiveAudience === 'guardians')
+        ) {
+          for (const s of scopedStudents) {
+            const gIds = await this.deps.guardianUserIdsFor(ctx, s.id);
+            for (const gid of gIds) {
+              schoolGuardianIds.add(gid);
+            }
+          }
+        }
         const recipientIds = new Set<string>();
 
         for (const usr of allUsers) {
           if (schoolId) {
             if (usr.roles.includes(Role.guardian)) {
-              let hasChildInSchool = false;
-              for (const s of scopedStudents) {
-                if (this.deps.guardianUserIdsFor) {
-                  const gIds = await this.deps.guardianUserIdsFor(ctx, s.id);
-                  if (gIds.includes(usr.id)) {
-                    hasChildInSchool = true;
-                    break;
-                  }
-                }
-              }
-              if (!hasChildInSchool && usr.school_id !== schoolId) continue;
+              if (!schoolGuardianIds.has(usr.id) && usr.school_id !== schoolId) continue;
             } else if (usr.school_id !== schoolId) {
               continue;
             }
@@ -927,7 +936,7 @@ export class GovOrgRegionService {
         });
 
         return {
-          status: 200,
+          status: 201,
           body: projectAnnouncement(created),
         };
       }

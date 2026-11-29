@@ -576,9 +576,9 @@ test(
         )
       ).rows[0].n;
       assert.equal(eventsAfterCases, 0);
-      // 仅 breakGlass 1 条未迁移路由写 events，9 个已迁移个案/转介接口零双写
+      // breakGlass 已于阶段十一迁入独立 PG 仓储（ops-governance），全链路向 app_runtime.events 零双写
       const eventsTotalAfter = (await client.query(`SELECT count(*)::int AS n FROM app_runtime.events WHERE tenant_id = 'tenant-demo'`)).rows[0].n;
-      assert.equal(eventsTotalAfter - eventsBefore, 1);
+      assert.equal(eventsTotalAfter - eventsBefore, 0);
 
       // 真库密文检查
       const dbCase = (await client.query(`SELECT * FROM app_runtime.cases WHERE tenant_id = 'tenant-demo' AND id = $1`, [caseId])).rows[0];
@@ -759,18 +759,27 @@ test(
       assert.equal(JSON.stringify(htOnL2.body).includes(secretL2Note), false);
       assert.equal((await callHttp('GET', `/cases/${l2CaseId}`, { token: leaderToken, purpose: 'PUR-02' })).status, 403);
 
-      // 跨租户 grant 互不生效验证（正向与反向）
+      // 跨租户 grant 互不生效验证（正向与反向：直写 PG access_grants 验证多租户物理隔离）
       assert.equal(await runtime.hasActiveBreakGlass({ tenantId: 'tenant-demo', userId: 't3' }, 'ca1', 't3'), true);
       assert.equal(await runtime.hasActiveBreakGlass({ tenantId: 'tenant-demo', userId: 't1' }, 'ca1', 't1'), false);
       assert.equal(await runtime.hasActiveBreakGlass({ tenantId: 'tenant-other-bg', userId: 't3' }, 'ca1', 't3'), false);
-      runtime.recordBreakGlassGrant({
-        id: 'ag-cross-tenant-1',
-        tenantId: 'tenant-other-bg',
-        caseId: l2CaseId,
-        granteeUserId: 't3',
-        granteeAccount: 'leader01',
-        expiresAtMs: Date.now() + 600_000,
-      });
+      const crossGrant = await runtime.opsGovernanceService.repo.createAccessGrant(
+        { tenantId: 'tenant-other-bg', userId: 't3' },
+        {
+          caseId: l2CaseId,
+          caseNo: 'YL-2026-CROSS',
+          studentId: 's10',
+          schoolId: 'o-s1',
+          granteeUserId: 't3',
+          granteeAccount: 'leader01',
+          granteeName: '杨校长',
+          granteeRole: Role.schoolLeader,
+          purpose: 'PUR-02',
+          reason: '跨租户隔离回归：异租户破窗授权绝不可在当前租户生效。',
+          minutes: 10,
+        },
+      );
+      assert.ok(crossGrant.id);
       assert.equal((await callHttp('GET', `/cases/${l2CaseId}`, { token: leaderToken, purpose: 'PUR-02' })).status, 403);
 
       // ── Part B: Blocker-02 跨校 / 跨生 / 终态 alert_id 立案前置拦截与 SQL 锁定 ──
@@ -984,6 +993,10 @@ test(
     } finally {
       await client
         .query(`DELETE FROM app_runtime.directory_users WHERE tenant_id = 'tenant-demo' AND id = 'u-os4-r1'`)
+        .catch(() => undefined);
+      await client.query(`SELECT set_config('app.tenant_id', 'tenant-other-bg', false)`).catch(() => undefined);
+      await client
+        .query(`DELETE FROM app_runtime.access_grants WHERE tenant_id = 'tenant-other-bg'`)
         .catch(() => undefined);
       client.release();
       await pool.end();
