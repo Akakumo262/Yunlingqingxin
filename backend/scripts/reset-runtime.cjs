@@ -92,6 +92,12 @@ const pool = new Pool({ connectionString: url });
       app_runtime.institution_review_logs,
       app_runtime.roster_import_batches,
       app_runtime.announcements,
+      app_runtime.export_requests,
+      app_runtime.export_approval_logs,
+      app_runtime.access_grants,
+      app_runtime.access_grant_review_logs,
+      app_runtime.help_faqs,
+      app_runtime.user_feedbacks,
       app_runtime.notifications,
       app_runtime.guardian_task_progress,
       app_runtime.tenant_registry,
@@ -1112,8 +1118,120 @@ const pool = new Pool({ connectionString: url });
       );
     }
 
+    // 17. Seed Stage 11 Exports (ex1, ex2), Historical Break-Glass Access Grant (ag1) & Role-Segmented Help FAQs
+    const ex1Enc = encryptEnvelope(
+      'ops_governance',
+      '家长会前打印本班本月的活动参与情况（不含个人心理数据）。',
+      {
+        tenantId: tid,
+        table: 'app_runtime.export_requests',
+        recordId: 'ex1',
+        subjectId: 't1',
+        field: 'reason',
+      },
+    );
+    const ex1At = new Date(now - 5 * HOUR).toISOString();
+    await client.query(
+      `INSERT INTO app_runtime.export_requests
+         (tenant_id, id, scope, school_id, requester_id, requester_account, requester_name, requester_role,
+          reason_ciphertext, reason_iv, reason_tag, key_version, status, watermark, version, created_at, updated_at)
+       VALUES ($1, 'ex1', 'class_report', 'o-s1', 't1', 'teacher01', '李老师', 'head_teacher',
+               $2, $3, $4, 1, 'pending', '李老师 · 待批准', 1, $5::timestamptz, $5::timestamptz)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET
+         status = 'pending', watermark = EXCLUDED.watermark,
+         reason_ciphertext = EXCLUDED.reason_ciphertext, reason_iv = EXCLUDED.reason_iv, reason_tag = EXCLUDED.reason_tag,
+         approver_id = NULL, approver_name = NULL, approved_at = NULL, expires_at = NULL, downloads_left = NULL,
+         version = 1, updated_at = EXCLUDED.updated_at`,
+      [tid, ex1Enc.ciphertext, ex1Enc.iv, ex1Enc.tag, ex1At],
+    );
+
+    const ex2Enc = encryptEnvelope(
+      'ops_governance',
+      '提交市联席会议的月度报告。',
+      {
+        tenantId: tid,
+        table: 'app_runtime.export_requests',
+        recordId: 'ex2',
+        subjectId: 'e1',
+        field: 'reason',
+      },
+    );
+    const ex2CreatedAt = new Date(now - 2 * DAY).toISOString();
+    const ex2ApprovedAt = new Date(now - 2 * DAY + HOUR).toISOString();
+    const ex2ExpiresAt = new Date(now - 1 * DAY).toISOString();
+    const ex2DateLabel = new Date(now - 2 * DAY).toISOString().slice(0, 10);
+    await client.query(
+      `INSERT INTO app_runtime.export_requests
+         (tenant_id, id, scope, school_id, requester_id, requester_account, requester_name, requester_role,
+          reason_ciphertext, reason_iv, reason_tag, key_version, status, watermark,
+          approver_id, approver_name, approved_at, expires_at, downloads_left, version, created_at, updated_at)
+       VALUES ($1, 'ex2', 'region_report', NULL, 'e1', 'edu01', '教体局德育科', 'edu_admin',
+               $2, $3, $4, 1, 'approved', $5,
+               't3', '杨校长', $6::timestamptz, $7::timestamptz, 1, 1, $8::timestamptz, $6::timestamptz)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET
+         status = 'approved', watermark = EXCLUDED.watermark,
+         reason_ciphertext = EXCLUDED.reason_ciphertext, reason_iv = EXCLUDED.reason_iv, reason_tag = EXCLUDED.reason_tag,
+         approver_id = EXCLUDED.approver_id, approver_name = EXCLUDED.approver_name,
+         approved_at = EXCLUDED.approved_at, expires_at = EXCLUDED.expires_at, downloads_left = 1,
+         version = 1, updated_at = EXCLUDED.updated_at`,
+      [tid, ex2Enc.ciphertext, ex2Enc.iv, ex2Enc.tag, `教体局德育科 · ${ex2DateLabel}`, ex2ApprovedAt, ex2ExpiresAt, ex2CreatedAt],
+    );
+
+    const ag1Enc = encryptEnvelope(
+      'ops_governance',
+      '学生深夜求助，需立即查看既往干预记录以判断是否联系监护人与医院。',
+      {
+        tenantId: tid,
+        table: 'app_runtime.access_grants',
+        recordId: 'ag1',
+        subjectId: 's5',
+        field: 'reason',
+      },
+    );
+    const ag1CreatedAt = new Date(now - 3 * DAY + 20 * 60_000).toISOString();
+    const ag1ExpiresAt = new Date(now - 3 * DAY + 140 * 60_000).toISOString();
+    const ag1ReviewedAt = new Date(now - 2 * DAY).toISOString();
+    await client.query(
+      `INSERT INTO app_runtime.access_grants
+         (tenant_id, id, case_id, case_no, student_id, school_id, grantee_user_id, grantee_account, grantee_name, grantee_role,
+          purpose, reason_ciphertext, reason_iv, reason_tag, key_version,
+          status, expires_at, reviewed, reviewed_by, reviewed_by_id, reviewed_at, version, created_at, updated_at)
+       VALUES ($1, 'ag1', 'ca1', 'YL-2026-0001', 's5', 'o-s1', 't2', 'psy01', '周老师', 'psychologist',
+               'PUR-02', $2, $3, $4, 1,
+               'approved', $5::timestamptz, true, '审计员', 'a1', $6::timestamptz, 1, $7::timestamptz, $6::timestamptz)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET
+         reason_ciphertext = EXCLUDED.reason_ciphertext, reason_iv = EXCLUDED.reason_iv, reason_tag = EXCLUDED.reason_tag,
+         status = 'approved', expires_at = EXCLUDED.expires_at,
+         reviewed = true, reviewed_by = '审计员', reviewed_by_id = 'a1', reviewed_at = EXCLUDED.reviewed_at,
+         version = 1, updated_at = EXCLUDED.updated_at`,
+      [tid, ag1Enc.ciphertext, ag1Enc.iv, ag1Enc.tag, ag1ExpiresAt, ag1ReviewedAt, ag1CreatedAt],
+    );
+
+    const faqBuckets = [
+      ['student', fixtures.FAQS_STUDENT],
+      ['guardian', fixtures.FAQS_GUARDIAN],
+      ['staff', fixtures.FAQS_STAFF],
+    ];
+    for (const [audience, entries] of faqBuckets) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const [groupName, question, answer] = entries[i];
+        const rowId = `faq-${audience}-${i + 1}`;
+        const displayId = `faq${i + 1}`;
+        await client.query(
+          `INSERT INTO app_runtime.help_faqs
+             (tenant_id, id, display_id, audience, group_name, question, answer, sort_order)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (tenant_id, id) DO UPDATE SET
+             display_id = EXCLUDED.display_id, audience = EXCLUDED.audience,
+             group_name = EXCLUDED.group_name, question = EXCLUDED.question,
+             answer = EXCLUDED.answer, sort_order = EXCLUDED.sort_order`,
+          [tid, rowId, displayId, audience, groupName, question, answer, i + 1],
+        );
+      }
+    }
+
     await client.query('COMMIT');
-    console.log('运行期全表已清空并重灌权威演示种子（多租户、机构、名册、公告、通知、护照、打卡、测评样本、安全规则、督办、观察、个案转介、内容生涯、成长圈、计划活动与协同回访）');
+    console.log('运行期全表已清空并重灌权威演示种子（118/118 全模块：多租户、机构、名册、公告、导出审批、破窗授权、帮助中心、通知、护照、打卡、测评样本、安全规则、督办、观察、个案转介、内容生涯、成长圈、计划活动与协同回访）');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;

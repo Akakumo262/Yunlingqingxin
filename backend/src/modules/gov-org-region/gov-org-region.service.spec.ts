@@ -143,7 +143,7 @@ test('Stage 10 [Institutions #51-#54 + CasesReferrals]: apply -> review queue RB
     },
     undefined,
   );
-  assert.equal(applyRes.status, 200);
+  assert.equal(applyRes.status, 201);
   const applied = applyRes.body as any;
   assert.equal(applied.status, 'applied');
   assert.equal(applied.license_no, 'YN-LIC-202688');
@@ -460,7 +460,7 @@ test('Stage 10 [Roster #104-#105 + Announcements #106-#107 + Stage 9 R1 S1 & S2]
     { params: {}, query: {}, body: { title: '云岭一中校内作息调整', body: '仅本校师生可见', audience: 'all' } },
     'leader01',
   );
-  assert.equal(schoolAnn.status, 200);
+  assert.equal(schoolAnn.status, 201);
 
   const os1StudentAnns = (await h.service.handle('announcementList', { params: {}, query: {} }, 'student01')).body as any[];
   assert.ok(os1StudentAnns.some((a) => a.title === '云岭一中校内作息调整'), '本校学生可见本校公告');
@@ -579,7 +579,7 @@ test('Stage 10 [Real PostgreSQL 16 + Fastify HTTP + FORCE RLS + 42501 Append-Onl
         contact_phone: '13811223344',
       },
     });
-    assert.equal(applyHttp.status, 200);
+    assert.equal(applyHttp.status, 201);
     createdInstId = applyHttp.body.id as string;
     assert.equal(applyHttp.body.status, 'applied');
     assert.equal(applyHttp.body.contact_phone, undefined);
@@ -830,7 +830,7 @@ test('Stage 10 [Real PostgreSQL 16 + Fastify HTTP + FORCE RLS + 42501 Append-Onl
       token: leader1.token,
       body: { title: os1AnnTitle, body: '仅云岭演示中学可见', audience: 'all' },
     });
-    assert.equal(os1AnnRes.status, 200);
+    assert.equal(os1AnnRes.status, 201);
     createdAnnIds.push(os1AnnRes.body.id as string);
 
     const stu1Anns = await api('GET', '/announcements', { token: stu1.token });
@@ -843,7 +843,7 @@ test('Stage 10 [Real PostgreSQL 16 + Fastify HTTP + FORCE RLS + 42501 Append-Onl
       token: ops1.token,
       body: { title: regGuardianTitle, body: '面向全区家长发布', audience: 'guardians' },
     });
-    assert.equal(regAnnRes.status, 200);
+    assert.equal(regAnnRes.status, 201);
     createdAnnIds.push(regAnnRes.body.id as string);
     assert.ok((await api('GET', '/announcements', { token: parent1.token })).body.some((a: any) => a.title === regGuardianTitle));
     assert.equal((await api('GET', '/announcements', { token: stu1.token })).body.some((a: any) => a.title === regGuardianTitle), false);

@@ -2,17 +2,15 @@ import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import * as jwt from 'jsonwebtoken';
-import { createMock, fixtures, type MockRequest } from '@yunling/contracts/dist/mock';
+import { fixtures } from '@yunling/contracts/dist/mock';
 import {
   API_PREFIX,
   CheckInCreateReq,
   HeaderNames,
   matchRoute,
   Routes,
-  type Notice,
   type PurposeCode,
   type Role,
-  type RouteDef,
   type RouteName,
 } from '@yunling/contracts';
 import { z } from 'zod';
@@ -25,7 +23,7 @@ import { NotificationService } from '../common/notifications';
 import { PassportStampService } from '../common/passport-stamp';
 import { formatProblemBody, parseZod, Problem } from '../common/problem';
 import { RefreshTokenFamily } from '../common/refresh-token-family';
-import { withTenantConnection, type TenantCtx } from './db';
+import type { TenantCtx } from './db';
 import { CheckInRepository } from '../modules/check-in/check-in.repository';
 import { CheckInService, type CheckInActor } from '../modules/check-in/check-in.service';
 import { IdentityDailyRepository, IdentityDailyService } from '../modules/identity-daily/identity-daily.service';
@@ -47,6 +45,8 @@ import { CollabFollowupRepository } from '../modules/collab-followup/collab-foll
 import { CollabFollowupService } from '../modules/collab-followup/collab-followup.service';
 import { GovOrgRegionRepository } from '../modules/gov-org-region/gov-org-region.repository';
 import { GovOrgRegionService } from '../modules/gov-org-region/gov-org-region.service';
+import { OpsGovernanceRepository } from '../modules/ops-governance/ops-governance.repository';
+import { OpsGovernanceService } from '../modules/ops-governance/ops-governance.service';
 
 type JsonRecord = Record<string, unknown>;
 export type RuntimeRequest = {
@@ -186,27 +186,20 @@ const GOV_ORG_REGION_ROUTES = new Set<RouteName>([
   'announcementList',
   'announcementCreate',
 ]);
-const SENSITIVE_READS = new Set<RouteName>([
-  'alertList',
-  'classBoard',
-  'studentCard',
-  'caseList',
-  'caseGet',
-  'assessmentReport',
-  'referralList',
-  'regionReport',
-  'assessmentOverview',
-  'activityRoster',
-  'followUps',
-  'accessGrantList',
+const OPS_GOVERNANCE_ROUTES = new Set<RouteName>([
+  'exportCreate',
   'exportList',
-  'regionDocument',
+  'exportApprove',
+  'breakGlass',
+  'accessGrantList',
+  'accessGrantReview',
+  'systemHealth',
+  'helpFaqs',
+  'feedbackCreate',
 ]);
-const JSON_NULL = JSON.stringify(null);
 
 @Injectable()
 export class RuntimeService implements OnModuleDestroy {
-  private readonly mock = createMock();
   public readonly pool: Pool | null;
   public readonly crypto: CryptoEnvelopeService;
   public readonly audit: AuditService;
@@ -226,19 +219,8 @@ export class RuntimeService implements OnModuleDestroy {
   public readonly plansActivitiesService: PlansActivitiesService;
   public readonly collabFollowupService: CollabFollowupService;
   public readonly govOrgRegionService: GovOrgRegionService;
+  public readonly opsGovernanceService: OpsGovernanceService;
 
-  private readonly seenMockNoticeIds = new Set<string>();
-  private readonly breakGlassGrants = new Map<
-    string,
-    {
-      id: string;
-      tenantId: string;
-      caseId: string;
-      granteeUserId: string;
-      granteeAccount: string;
-      expiresAtMs: number;
-    }
-  >();
   private readonly ready: Promise<void>;
 
   constructor() {
@@ -269,12 +251,29 @@ export class RuntimeService implements OnModuleDestroy {
       this.directory,
       (tid, acc, pwd) => identityRepo.credential({ tenantId: tid }, acc, pwd),
     );
+    const opsGovernanceRepo = new OpsGovernanceRepository(this.pool, this.crypto);
 
     this.govOrgRegionService = new GovOrgRegionService(govOrgRegionRepo, this.audit, {
       directory: this.directory,
       notifications: this.notifications,
       getGuardianChildren: (ctx, acc) => identityRepo.getGuardianChildren(ctx, acc),
       guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
+    });
+
+    this.opsGovernanceService = new OpsGovernanceService(opsGovernanceRepo, this.audit, {
+      directory: this.directory,
+      notifications: this.notifications,
+      findCaseForBreakGlass: async (ctx, caseId) => {
+        const row = await casesRepo.findCase(ctx, caseId);
+        if (!row) return null;
+        return {
+          id: row.id,
+          case_no: row.case_no,
+          student_id: row.student_id,
+          school_id: row.school_id,
+          level: row.level,
+        };
+      },
     });
 
     this.plansActivitiesService = new PlansActivitiesService(plansActivitiesRepo, this.audit, {
@@ -383,7 +382,6 @@ export class RuntimeService implements OnModuleDestroy {
       },
     });
 
-    this.snapshotInitialMockNotices();
     this.ready = this.initialize();
   }
 
@@ -393,62 +391,11 @@ export class RuntimeService implements OnModuleDestroy {
     await this.pool?.end();
   }
 
-  public recordBreakGlassGrant(grant: {
-    id: string;
-    tenantId: string;
-    caseId: string;
-    granteeUserId: string;
-    granteeAccount: string;
-    expiresAtMs: number;
-  }) {
-    if (!grant.tenantId || !grant.caseId || !grant.granteeUserId || !Number.isFinite(grant.expiresAtMs)) {
-      return;
-    }
-    this.breakGlassGrants.set(`${grant.tenantId}:${grant.id}`, grant);
-  }
-
+  /**
+   * 破窗四元组真库查询入口（彻底退役内存 breakGlassGrants Map，直连 PG app_runtime.access_grants）
+   */
   public async hasActiveBreakGlass(ctx: TenantCtx, caseId: string, userId: string): Promise<boolean> {
-    if (!ctx?.tenantId || !caseId || !userId) return false;
-    const actor =
-      (await this.directory.findUserById({ tenantId: ctx.tenantId }, userId)) ??
-      (await this.directory.findUserByAccount({ tenantId: ctx.tenantId }, userId));
-    if (!actor || actor.tenant_id !== ctx.tenantId) return false;
-    if (!actor.roles.includes('psychologist' as Role) && !actor.roles.includes('school_leader' as Role)) {
-      return false;
-    }
-    const now = Date.now();
-    for (const g of this.breakGlassGrants.values()) {
-      if (
-        g.tenantId === ctx.tenantId &&
-        g.caseId === caseId &&
-        (g.granteeUserId === actor.id || g.granteeAccount === actor.account) &&
-        g.expiresAtMs > now
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private snapshotInitialMockNotices() {
-    for (const u of fixtures.USERS) {
-      const r = this.mock.call('noticeList', { token: `mock.${u.account}` });
-      const items = ((r.body as JsonRecord)?.items ?? []) as Notice[];
-      for (const item of items) this.seenMockNoticeIds.add(`${u.id}:${item.id}`);
-    }
-  }
-
-  private async syncMockNotices(tenantId: string) {
-    for (const u of fixtures.USERS) {
-      if (u.tenant_id !== tenantId) continue;
-      const r = this.mock.call('noticeList', { token: `mock.${u.account}` });
-      const items = ((r.body as JsonRecord)?.items ?? []) as Notice[];
-      const fresh = items.filter((item) => !this.seenMockNoticeIds.has(`${u.id}:${item.id}`));
-      for (const item of fresh.reverse()) {
-        this.seenMockNoticeIds.add(`${u.id}:${item.id}`);
-        await this.notifications.notify({ tenantId, userId: u.id }, [u.id], item.kind, item.title, item.body, item.link);
-      }
-    }
+    return this.opsGovernanceService.hasActiveBreakGlass(ctx, caseId, userId);
   }
 
   async handle(req: RuntimeRequest): Promise<{ status: number; body: unknown; contentType?: string }> {
@@ -496,7 +443,7 @@ export class RuntimeService implements OnModuleDestroy {
     const { name, params } = routeMatch;
     const route = Routes[name];
 
-    // 1. 真实 PostgreSQL 探活（P1-05）
+    // 1. 真实 PostgreSQL 探活（#1 health）
     if (name === 'health') {
       if (!this.pool) {
         return { status: 200, body: { status: 'ok', data: 'memory', time: new Date().toISOString() } };
@@ -534,7 +481,18 @@ export class RuntimeService implements OnModuleDestroy {
         !hasRole &&
         (name === 'rosterPreview' || name === 'rosterCommit') &&
         found.roles.includes('school_leader' as Role);
-      if (!hasRole && !hasLeaderBreakGlass && !hasPsyAppointmentCancel && !hasLeaderRosterAccess) {
+      const hasAuditorHealthAccess =
+        !hasRole &&
+        name === 'systemHealth' &&
+        found.roles.includes('auditor' as Role);
+
+      if (
+        !hasRole &&
+        !hasLeaderBreakGlass &&
+        !hasPsyAppointmentCancel &&
+        !hasLeaderRosterAccess &&
+        !hasAuditorHealthAccess
+      ) {
         await this.audit.recordPersistent(
           {
             actorId: found.id,
@@ -546,7 +504,11 @@ export class RuntimeService implements OnModuleDestroy {
             result: 'deny',
             requestId,
           },
-          { tenantId: found.tenant_id, account: found.account },
+          {
+            tenantId: found.tenant_id,
+            account: found.account,
+            detail: { reason: 'gateway_role_forbidden' },
+          },
         );
         throw new Problem(403, 'FORBIDDEN', '当前角色无权访问');
       }
@@ -563,7 +525,11 @@ export class RuntimeService implements OnModuleDestroy {
             result: 'deny',
             requestId,
           },
-          { tenantId: found.tenant_id, account: found.account },
+          {
+            tenantId: found.tenant_id,
+            account: found.account,
+            detail: { reason: 'gateway_purpose_denied', required_purpose: route.purpose },
+          },
         );
         throw new Problem(403, 'PURPOSE_DENIED', '目的码不允许', `该接口要求 ${route.purpose}，当前为 ${sentPurpose ?? '未携带'}`);
       }
@@ -574,7 +540,7 @@ export class RuntimeService implements OnModuleDestroy {
     const tenantId = dbUser?.tenant_id ?? fixtures.TENANT_ID;
     const ctx: TenantCtx = { tenantId, userId: dbUser?.id, studentId: dbUser?.student_id };
 
-    // 3. 审计日志与组织树直连权威底座
+    // 3. 审计日志（#59）与组织树（#55）直连权威底座
     if (name === 'auditEvents' && dbUser) {
       const page = await this.audit.listPersistent(ctx, req.query ?? {});
       return { status: 200, body: page };
@@ -584,7 +550,7 @@ export class RuntimeService implements OnModuleDestroy {
       return { status: 200, body: tree };
     }
 
-    // 4. 阶段三：独立测评仓储
+    // 4. 阶段三：独立测评仓储（6 路由）
     if (ASSESSMENT_ROUTES.has(name)) {
       const response = await this.assessmentService.handle(
         name,
@@ -617,7 +583,7 @@ export class RuntimeService implements OnModuleDestroy {
       return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
     }
 
-    // 5. 阶段四：独立安全预警与督办仓储
+    // 5. 阶段四：独立安全预警与督办仓储（13 路由）
     if (SAFETY_ROUTES.has(name)) {
       const response = await this.safetyAlertsService.handle(
         name,
@@ -635,7 +601,7 @@ export class RuntimeService implements OnModuleDestroy {
       return { status: response.status, body: response.body, contentType: response.status >= 400 ? 'application/problem+json' : undefined };
     }
 
-    // 6. 阶段一：独立打卡仓储（停止向 app_runtime.events 冗余双写）
+    // 6. 阶段一：独立打卡仓储（2 路由）
     if (name === 'checkInCreate' || name === 'checkInList') {
       const actor: CheckInActor = {
         account: dbUser!.account,
@@ -656,7 +622,7 @@ export class RuntimeService implements OnModuleDestroy {
       return { status: 200, body };
     }
 
-    // 7. 阶段二：身份、同意、隐私、护照、首页与家长摘要（停止向 app_runtime.events 冗余双写）
+    // 7. 阶段二：身份、同意、隐私、护照、首页与家长摘要独立仓储（18 路由）
     if (IDENTITY_DAILY_ROUTES.has(name)) {
       const response = await this.identityDailyService.handle(
         name,
@@ -668,10 +634,6 @@ export class RuntimeService implements OnModuleDestroy {
         return { status: response.status, body: response.body, contentType: 'application/problem+json' };
       }
 
-      // 仅对尚未迁移模块同步同意状态到内存模拟态，不污染 guardianBind/passport/guardianSummary/homeGet
-      if ((name === 'consentGrant' || name === 'consentRevoke') && account) {
-        this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
-      }
       if (name === 'consentRevoke' && params.purpose === 'ai' && dbUser) {
         const purgeUserIds = new Set<string>([dbUser.id]);
         const targetStudentIds = await this.identityDailyService.resolveSubjectStudentIds(ctx, dbUser);
@@ -693,7 +655,7 @@ export class RuntimeService implements OnModuleDestroy {
       return { status: response.status, body: response.body };
     }
 
-    // 7.5 阶段五：独立个案与转介仓储（停止向 app_runtime.events 冗余双写）
+    // 8. 阶段五：独立个案与转介仓储（9 路由）
     if (CASES_REFERRALS_ROUTES.has(name)) {
       const response = await this.casesReferralsService.handle(
         name,
@@ -708,7 +670,7 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 7.6 阶段六：独立内容与生涯仓储（14 路由，停止向 app_runtime.events 冗余双写）
+    // 9. 阶段六：独立内容与生涯仓储（14 路由）
     if (CONTENT_CAREER_ROUTES.has(name)) {
       const response = await this.contentCareerService.handle(
         name,
@@ -723,7 +685,7 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 7.7 阶段七：AI 成长助手独立仓储（ARCH-04 零信任四道防线，停止向 app_runtime.events 冗余双写）
+    // 10. 阶段七：AI 成长助手独立仓储（1 路由）
     if (AI_COMPANION_ROUTES.has(name)) {
       const response = await this.aiCompanionService.handle(
         name,
@@ -738,7 +700,7 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 7.8 阶段七：成长圈独立仓储（7 路由，停止向 app_runtime.events 冗余双写）
+    // 11. 阶段七：成长圈独立仓储（7 路由）
     if (GROWTH_CIRCLES_ROUTES.has(name)) {
       const response = await this.growthCirclesService.handle(
         name,
@@ -753,7 +715,7 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 7.9 阶段八：计划微行动 + 五育活动与见证盖章独立仓储（14 路由，停止向 app_runtime.events 冗余双写）
+    // 12. 阶段八：计划微行动 + 五育活动与见证盖章独立仓储（14 路由）
     if (PLANS_ACTIVITIES_ROUTES.has(name)) {
       const response = await this.plansActivitiesService.handle(
         name,
@@ -768,7 +730,7 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 7.10 阶段九：心理预约 + 家校沟通单 + 班级推送与跟进回访独立仓储（11 路由，停止向 app_runtime.events 冗余双写）
+    // 13. 阶段九：心理预约 + 家校沟通单 + 班级推送与跟进回访独立仓储（11 路由）
     if (COLLAB_FOLLOWUP_ROUTES.has(name)) {
       const response = await this.collabFollowupService.handle(
         name,
@@ -783,7 +745,7 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 7.11 阶段十：协作机构准入 + 区域看板/报告 + 多租户 + 名册导入 + 公告独立仓储（11 路由，停止向 app_runtime.events 冗余双写）
+    // 14. 阶段十：协作机构准入 + 区域看板/报告 + 多租户 + 名册导入 + 公告独立仓储（11 路由）
     if (GOV_ORG_REGION_ROUTES.has(name)) {
       const response = await this.govOrgRegionService.handle(
         name,
@@ -798,269 +760,30 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 8. 其余待迁移模块（阶段十–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案数据
-    let breakGlassTarget: { id: string; case_no: string } | null = null;
-    if (name === 'breakGlass' && dbUser) {
-      const meta = await this.casesReferralsService.findCaseMetaForBridge(ctx, dbUser, params.id, sentPurpose, requestId);
-      breakGlassTarget = { id: meta.id, case_no: meta.case_no };
-    }
-
-    const internalMockToken = account ? `mock.${account}` : undefined;
-    const mockParams = breakGlassTarget && params.id !== 'ca1' ? { ...params, id: 'ca1' } : params;
-    const mockReq: MockRequest = { token: internalMockToken, purpose: sentPurpose, params: mockParams, query: req.query ?? {}, body: req.body };
-    const response = this.mock.call(name, mockReq);
-
-    if (response.status >= 400) {
-      if (response.status === 403 && dbUser) {
-        await this.audit.recordPersistent(
-          {
-            actorId: dbUser.id,
-            actorRole: dbUser.roles[0],
-            purpose: sentPurpose ?? null,
-            action: `${route.method} ${route.path}`,
-            resourceType: route.path.split('/')[1] || 'route',
-            resourceId: params.id ?? null,
-            result: 'deny',
-            requestId,
-          },
-          { tenantId: dbUser.tenant_id, account: dbUser.account },
-        );
-      }
-      const p = response.body as JsonRecord;
+    // 15. 阶段十一（118/118 收官）：双人导出审批 + 破窗与紧急授权 + 系统健康/帮助/反馈独立仓储（9 路由）
+    if (OPS_GOVERNANCE_ROUTES.has(name)) {
+      const response = await this.opsGovernanceService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
+        account,
+        tenantId,
+      );
       return {
         status: response.status,
-        body: { ...p, request_id: requestId },
-        contentType: 'application/problem+json',
+        body: response.body,
+        contentType: response.status >= 400 ? 'application/problem+json' : undefined,
       };
     }
 
-    if (breakGlassTarget && dbUser && response.body && typeof response.body === 'object') {
-      const grantBody = response.body as JsonRecord;
-      grantBody.case_id = breakGlassTarget.id;
-      grantBody.case_no = breakGlassTarget.case_no;
-      this.recordBreakGlassGrant({
-        id: String(grantBody.id ?? `ag-${randomUUID()}`),
-        tenantId: dbUser.tenant_id,
-        caseId: breakGlassTarget.id,
-        granteeUserId: dbUser.id,
-        granteeAccount: dbUser.account,
-        expiresAtMs: Date.parse(String(grantBody.expires_at ?? '')),
-      });
-    }
-
-    // 跨模块通知同步（尚未迁移至独立仓储的过渡模块）
-    if (route.method !== 'GET') {
-      await this.syncMockNotices(tenantId);
-    }
-
-    // 统一持久化审计（写操作 + SENSITIVE_READS）
-    if (dbUser && (route.method !== 'GET' || SENSITIVE_READS.has(name))) {
-      await this.audit.recordPersistent(
-        {
-          actorId: dbUser.id,
-          actorRole: dbUser.roles[0],
-          purpose: route.purpose ?? sentPurpose ?? null,
-          action: `${route.method} ${route.path}`,
-          resourceType: route.path.split('/')[1] || 'route',
-          resourceId: params.id ?? null,
-          result: 'allow',
-          requestId,
-        },
-        { tenantId: dbUser.tenant_id, account: dbUser.account },
-      );
-    }
-
-    const eventAccount = account ?? (route.roles === 'public' && route.method !== 'GET' ? 'ops01' : undefined);
-    if (route.method !== 'GET' && eventAccount) {
-      await this.appendEvent(tenantId, eventAccount, route, name, sentPurpose ?? null, params, req.query ?? {}, req.body, response.body);
-    }
-    return { status: response.status, body: response.body };
+    throw new Problem(404, 'NOT_FOUND', '未注册的路由处理器');
   }
 
   private async initialize() {
     if (!this.pool) {
-      if (process.env.NODE_ENV === 'production') throw new Error('DATABASE_URL must be configured in production');
-      return;
-    }
-    try {
-      const tenantRes = await this.pool.query<{ tenant_code: string }>(`SELECT tenant_code FROM app_runtime.tenant_registry`);
-      const tenants = [...new Set([fixtures.TENANT_ID, ...tenantRes.rows.map((r) => r.tenant_code)])];
-      for (const tenantId of tenants) {
-        await this.replayTenantEvents(tenantId);
-      }
-      this.snapshotInitialMockNotices();
-    } catch (err) {
-      console.warn('[runtime] 初始化历史过渡事件重放警告：', err instanceof Error ? err.message : 'unknown');
-    }
-  }
-
-  private async replayTenantEvents(tenantId: string) {
-    if (!this.pool) return;
-    const rows = await withTenantConnection(this.pool, { tenantId }, async (client) => {
-      const r = await client.query<{
-        id: string;
-        account: string;
-        route_name: RouteName;
-        purpose: PurposeCode | null;
-        params: Record<string, string>;
-        query: Record<string, unknown>;
-        payload_ciphertext: string;
-        payload_iv: string;
-        payload_tag: string;
-        result_ciphertext: string | null;
-        result_iv: string | null;
-        result_tag: string | null;
-        key_version: number;
-      }>(
-        `SELECT id::text AS id, account, route_name, purpose, params, query,
-                payload_ciphertext, payload_iv, payload_tag,
-                result_ciphertext, result_iv, result_tag, key_version
-           FROM app_runtime.events
-          WHERE tenant_id = $1
-          ORDER BY id ASC`,
-        [tenantId],
-      );
-      return r.rows;
-    });
-
-    const idMap = new Map<string, string>();
-    for (const row of rows) {
-      if (
-        IDENTITY_DAILY_ROUTES.has(row.route_name) ||
-        ASSESSMENT_ROUTES.has(row.route_name) ||
-        SAFETY_ROUTES.has(row.route_name) ||
-        CASES_REFERRALS_ROUTES.has(row.route_name) ||
-        CONTENT_CAREER_ROUTES.has(row.route_name) ||
-        AI_COMPANION_ROUTES.has(row.route_name) ||
-        GROWTH_CIRCLES_ROUTES.has(row.route_name) ||
-        PLANS_ACTIVITIES_ROUTES.has(row.route_name) ||
-        COLLAB_FOLLOWUP_ROUTES.has(row.route_name) ||
-        row.route_name === 'checkInCreate'
-      ) {
-        continue;
-      }
-      try {
-        const rawBody = this.crypto.decrypt(
-          'runtime_events',
-          { ciphertext: row.payload_ciphertext, iv: row.payload_iv, tag: row.payload_tag, keyVersion: row.key_version },
-          { tenantId, table: 'app_runtime.events', recordId: row.id, subjectId: row.account, field: 'payload' },
-        );
-        const parsedBody = rawBody === JSON_NULL ? undefined : JSON.parse(rawBody);
-        const body = this.replaceIds(parsedBody, idMap);
-        const params = this.replaceIds(row.params, idMap);
-        const query = this.replaceIds(row.query, idMap);
-        const replayParams =
-          row.route_name === 'breakGlass' && params?.id && params.id !== 'ca1'
-            ? { ...params, id: 'ca1' }
-            : params;
-        const result = this.mock.call(row.route_name, {
-          token: AUTH_ROUTES.has(row.route_name) ? undefined : `mock.${row.account}`,
-          purpose: row.purpose,
-          params: replayParams,
-          query,
-          body,
-        });
-        if (result.status >= 300) {
-          console.warn(`[runtime] 跳过不可重放历史事件 ${row.route_name} (${result.status})`);
-          continue;
-        }
-        if (row.result_ciphertext && row.result_iv && row.result_tag) {
-          const rawRes = this.crypto.decrypt(
-            'runtime_events',
-            { ciphertext: row.result_ciphertext, iv: row.result_iv, tag: row.result_tag, keyVersion: row.key_version },
-            { tenantId, table: 'app_runtime.events', recordId: row.id, subjectId: row.account, field: 'result' },
-          );
-          const original = rawRes === JSON_NULL ? undefined : JSON.parse(rawRes);
-          if (
-            row.route_name === 'breakGlass' &&
-            result.body &&
-            typeof result.body === 'object' &&
-            original &&
-            typeof original === 'object'
-          ) {
-            const grantBody = result.body as JsonRecord;
-            const origGrant = original as JsonRecord;
-            const realCaseId = String(origGrant.case_id ?? params.id ?? '');
-            grantBody.case_id = realCaseId;
-            if (origGrant.case_no) {
-              grantBody.case_no = String(origGrant.case_no);
-            }
-            if (origGrant.expires_at) {
-              grantBody.expires_at = String(origGrant.expires_at);
-            }
-            const replayActor = await this.directory.findUserByAccount({ tenantId }, row.account);
-            if (replayActor && realCaseId) {
-              this.recordBreakGlassGrant({
-                id: String(origGrant.id ?? grantBody.id ?? `ag-replay-${row.id}`),
-                tenantId,
-                caseId: realCaseId,
-                granteeUserId: replayActor.id,
-                granteeAccount: replayActor.account,
-                expiresAtMs: Date.parse(String(origGrant.expires_at ?? grantBody.expires_at ?? '')),
-              });
-            }
-          }
-          this.collectIds(original, result.body, idMap);
-        }
-      } catch (err) {
-        console.warn(`[runtime] 跳过无法解密或已淘汰格式的历史事件 #${row.id}:`, err instanceof Error ? err.message : 'unknown');
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('DATABASE_URL must be configured in production');
       }
     }
-  }
-
-  private async appendEvent(
-    tenantId: string,
-    account: string,
-    _route: RouteDef,
-    name: RouteName,
-    purpose: PurposeCode | null,
-    params: Record<string, string>,
-    query: Record<string, unknown>,
-    body: unknown,
-    responseBody: unknown,
-  ) {
-    if (!this.pool) return;
-    await withTenantConnection(this.pool, { tenantId }, async (client) => {
-      const seqRes = await client.query<{ id: string }>(`SELECT nextval('app_runtime.events_id_seq')::text AS id`);
-      const eventId = seqRes.rows[0].id;
-      const encrypted = this.crypto.encrypt('runtime_events', body === undefined ? JSON_NULL : JSON.stringify(body), {
-        tenantId,
-        table: 'app_runtime.events',
-        recordId: eventId,
-        subjectId: account,
-        field: 'payload',
-      });
-      const result = this.crypto.encrypt('runtime_events', responseBody === undefined ? JSON_NULL : JSON.stringify(responseBody), {
-        tenantId,
-        table: 'app_runtime.events',
-        recordId: eventId,
-        subjectId: account,
-        field: 'result',
-      });
-      await client.query(
-        `INSERT INTO app_runtime.events
-           (id, tenant_id, account, route_name, purpose, params, query,
-            payload_ciphertext, payload_iv, payload_tag,
-            result_ciphertext, result_iv, result_tag, key_version)
-         VALUES ($1::bigint, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12, $13, $14)`,
-        [
-          eventId,
-          tenantId,
-          account,
-          name,
-          purpose,
-          JSON.stringify(params),
-          JSON.stringify(query),
-          encrypted.ciphertext,
-          encrypted.iv,
-          encrypted.tag,
-          result.ciphertext,
-          result.iv,
-          result.tag,
-          encrypted.keyVersion,
-        ],
-      );
-    });
   }
 
   private buildClaims(user: DirectoryUserRow): AuthTokenClaims {
@@ -1096,31 +819,6 @@ export class RuntimeService implements OnModuleDestroy {
       refresh_token: refreshToken,
       expires_in: config.accessTtlSec,
     };
-  }
-
-  private replaceIds<T>(value: T, idMap: Map<string, string>): T {
-    if (typeof value === 'string') return (idMap.get(value) ?? value) as T;
-    if (Array.isArray(value)) return value.map((item) => this.replaceIds(item, idMap)) as T;
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(Object.entries(value as JsonRecord).map(([k, v]) => [k, this.replaceIds(v, idMap)])) as T;
-    }
-    return value;
-  }
-
-  private collectIds(original: unknown, replayed: unknown, idMap: Map<string, string>) {
-    if (typeof original === 'string' && typeof replayed === 'string' && /^[a-z]+-\d+$/.test(original) && /^[a-z]+-\d+$/.test(replayed)) {
-      idMap.set(original, replayed);
-      return;
-    }
-    if (Array.isArray(original) && Array.isArray(replayed)) {
-      original.forEach((value, index) => this.collectIds(value, replayed[index], idMap));
-      return;
-    }
-    if (original && replayed && typeof original === 'object' && typeof replayed === 'object') {
-      for (const key of Object.keys(original as JsonRecord)) {
-        this.collectIds((original as JsonRecord)[key], (replayed as JsonRecord)[key], idMap);
-      }
-    }
   }
 
   private header(value: string | string[] | undefined): string | undefined {

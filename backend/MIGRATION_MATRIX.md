@@ -111,20 +111,20 @@
 | 105 | MoreRoutes | rosterCommit | POST | `/orgs/import/commit` | independent_pg_repo | M10-gov-org-region 独立仓储 |
 | 106 | MoreRoutes | announcementList | GET | `/announcements` | independent_pg_repo | M10-gov-org-region 独立仓储 |
 | 107 | MoreRoutes | announcementCreate | POST | `/announcements` | independent_pg_repo | M10-gov-org-region 独立仓储 |
-| 108 | MoreRoutes | exportCreate | POST | `/exports` | mock_fallback | M2+ 分模块迁移 |
-| 109 | MoreRoutes | exportList | GET | `/exports` | mock_fallback | M2+ 分模块迁移 |
-| 110 | MoreRoutes | exportApprove | POST | `/exports/:id/approve` | mock_fallback | M2+ 分模块迁移 |
-| 111 | MoreRoutes | breakGlass | POST | `/cases/:id/break-glass` | mock_fallback | M2+ 分模块迁移 |
-| 112 | MoreRoutes | accessGrantList | GET | `/access-grants` | mock_fallback | M2+ 分模块迁移 |
-| 113 | MoreRoutes | accessGrantReview | POST | `/access-grants/:id/review` | mock_fallback | M2+ 分模块迁移 |
+| 108 | MoreRoutes | exportCreate | POST | `/exports` | independent_pg_repo | M11-ops-governance 独立仓储 |
+| 109 | MoreRoutes | exportList | GET | `/exports` | independent_pg_repo | M11-ops-governance 独立仓储 |
+| 110 | MoreRoutes | exportApprove | POST | `/exports/:id/approve` | independent_pg_repo | M11-ops-governance 独立仓储 |
+| 111 | MoreRoutes | breakGlass | POST | `/cases/:id/break-glass` | independent_pg_repo | M11-ops-governance 独立仓储 |
+| 112 | MoreRoutes | accessGrantList | GET | `/access-grants` | independent_pg_repo | M11-ops-governance 独立仓储 |
+| 113 | MoreRoutes | accessGrantReview | POST | `/access-grants/:id/review` | independent_pg_repo | M11-ops-governance 独立仓储 |
 | 114 | MoreRoutes | regionDocument | GET | `/reports/region/document` | independent_pg_repo | M10-gov-org-region 独立仓储 |
-| 115 | MoreRoutes | systemHealth | GET | `/admin/health` | mock_fallback | M2+ 分模块迁移 |
-| 116 | MoreRoutes | helpFaqs | GET | `/help/faqs` | mock_fallback | M2+ 分模块迁移 |
-| 117 | MoreRoutes | feedbackCreate | POST | `/feedback` | mock_fallback | M2+ 分模块迁移 |
+| 115 | MoreRoutes | systemHealth | GET | `/admin/health` | independent_pg_repo | M11-ops-governance 独立仓储 |
+| 116 | MoreRoutes | helpFaqs | GET | `/help/faqs` | independent_pg_repo | M11-ops-governance 独立仓储 |
+| 117 | MoreRoutes | feedbackCreate | POST | `/feedback` | independent_pg_repo | M11-ops-governance 独立仓储 |
 | 118 | MoreRoutes | postLike | POST | `/posts/:id/like` | independent_pg_repo | M7-growth-circles 独立仓储 |
 
 ## 汇总
 
-- independent_pg_repo: 109
+- independent_pg_repo: 118
 - partial_pg: 0
-- mock_fallback: 9
+- mock_fallback: 0
