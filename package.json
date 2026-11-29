@@ -22,6 +22,9 @@
     "verify:docker": "node scripts/verify-dockerfile-static.cjs",
     "copyright:extract": "node scripts/export-copyright-source.cjs",
     "copyright:pdf": "node scripts/build-copyright-code-pdf.cjs",
+    "copyright:screenshots": "node scripts/capture-copyright-screenshots.cjs",
+    "copyright:manual": "node scripts/build-copyright-manual-pdf.cjs",
+    "copyright:verify-manual": "python scripts/verify-copyright-manual-pdf.py",
     "demo:start": "node scripts/start-local-demo.cjs",
     "demo:stop": "node scripts/stop-local-demo.cjs"
   },
