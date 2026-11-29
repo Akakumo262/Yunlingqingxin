@@ -2,18 +2,17 @@
 'use strict';
 
 /**
- * 云岭青心心理健康服务小程序软件 V1.0 · 计算机软件著作权源代码鉴别材料提取脚本
+ * 云岭青心心理健康服务系统 V1.0 · 计算机软件著作权源代码鉴别材料（前 30 页 + 后 30 页）提取脚本
  *
- * 规范对齐（中国版权保护中心 ccopyright.com.cn 零补正要求）：
- *   1. 定稿申报口径：软件全称「云岭青心心理健康服务小程序软件」、版本号「V1.0」、简称「云岭青心」；
- *   2. 模块采集顺序：contracts（核心契约定义） -> backend（核心服务与 0001–0018 迁移） -> miniapp（小程序端） -> web（教师与管理工作台收尾）；
- *   3. 严格剔除：node_modules、dist、build、.git、.swc、.temp、测试文件（spec/test）、
- *      contracts/src/mock 目录（合成样例数据）、contracts/src/index.ts（mock 重导出入口）、contracts/tools 目录、
- *      backend/src/config.ts（本地环境与开发态回退密钥样例）、backend/src/infra/store.ts 与 core.controllers.ts（G0 起步脚手架）、
- *      frontend/miniapp/src/pages 下各页面单行 index.config.ts、init-roles.sql、.env 系列、lockfile 及第三方资源；
- *   4. 分页前按安全列宽（<= 88 视觉字符列，ASCII 计 1 列、中文/全角计 2 列）软折行并剔除空行，
- *      再严格按 50 行/页切分前连续 30 页（1,500 视觉行）与后连续 30 页（1,500 视觉行，第 60 页第 50 行精确收尾于最末源文件末尾）；
- *   5. 内置敏感信息、真实个人信息、密钥、私人邮箱、真实 AppID、三方版权头与禁用词扫描器（命中数必须 === 0）。
+ * 2025–2026 中国版权保护中心（CPCC）零补正硬规对齐：
+ *   1. 定稿全称：「云岭青心心理健康服务系统」，版本号：「V1.0」，统一页眉：「云岭青心心理健康服务系统 V1.0」；
+ *   2. 零样式水页：仅采集纯原创 TypeScript 核心业务逻辑（.ts / .tsx），严禁混入 .css/.scss/.wxss/.wxml 样式或模板；
+ *   3. 起止边界与三维交叉一致性：
+ *      - 第 1 页第 1 行直接切入后端应用主入口 backend/src/main.ts（import 'reflect-metadata' -> bootstrap），零废话注释；
+ *      - 前 30 页（1,500 行）覆盖：主入口 -> 全量 API 路由权限契约 -> 登录认证与令牌族 -> 情绪打卡服务 -> 心理测评服务 -> 学生首页/AI陪伴/成长护照；
+ *      - 后 30 页（1,500 行）覆盖：主动求助与预约 -> 家长摘要与隐私授权 -> 家校沟通 -> 班级看板/五育活动/预警规则/督办 -> 个案转介 -> 区域看板 -> 教师心理工作台（第 60 页第 50 行精确收尾于 Workbench.tsx 完整闭合符 "}"）；
+ *   4. 自动剔除大段废话注释、空行、脚手架、测试文件与含本地回退密钥/IP 的配置文件，分页前按 <= 82 视觉列软折行（预留左侧行号栏宽度）；
+ *   5. 内置敏感信息、三方版权头、旧废止名称、真实 IP/邮箱/身份证/手机号与日期上限（<= 2026-11-26）门禁扫描。
  */
 
 const assert = require('node:assert/strict');
@@ -26,10 +25,11 @@ const OUT_DIR = path.join(ROOT, 'artifacts', 'copyright');
 const LINES_PER_PAGE = 50;
 const PAGES_PER_SECTION = 30;
 const SECTION_LINES = LINES_PER_PAGE * PAGES_PER_SECTION; // 1500
-const MAX_VISUAL_COLS = 88;
-const SOFTWARE_NAME = '云岭青心心理健康服务小程序软件';
+const MAX_VISUAL_COLS = 82; // 配合左侧行号列（01~50），确保 A4 单行零二次折行、零右侧截断
+const SOFTWARE_NAME = '云岭青心心理健康服务系统';
 const SOFTWARE_VERSION = 'V1.0';
 const SOFTWARE_HEADER = `${SOFTWARE_NAME} ${SOFTWARE_VERSION}`;
+const COMPLETION_DATE = '2026-11-26';
 
 const EXCLUDED_DIRS = new Set([
   'node_modules',
@@ -52,32 +52,39 @@ const EXCLUDED_DIRS = new Set([
 
 const EXCLUDED_REL_FILES = new Set([
   'contracts/src/index.ts',
+  'contracts/src/core.ts',
   'backend/src/config.ts',
   'backend/src/infra/store.ts',
   'backend/src/modules/core.controllers.ts',
+  'frontend/miniapp/src/utils/ui.ts',
 ]);
 
-const ALLOWED_EXTS = new Set(['.ts', '.tsx', '.sql', '.scss', '.css']);
+// 严禁纳入 .css / .scss / .wxss / .wxml 等样式水页，纯采集 TypeScript / TSX 核心逻辑
+const ALLOWED_EXTS = new Set(['.ts', '.tsx']);
 
 const SENSITIVE_RULES = [
   { name: 'PRIVATE_KEY_HEADER', regex: /BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY/i },
   { name: 'API_SECRET_KEY_TOKEN', regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|AKID[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,})\b/ },
   { name: 'REAL_WECHAT_APPID', regex: /\bwx[0-9a-f]{16}\b/i },
   { name: 'DB_URL_WITH_CREDENTIALS', regex: /\bpostgres(?:ql)?:\/\/[^/\s:@]+:[^@\s]+@/i },
-  { name: 'SQL_HARDCODED_ROLE_PASSWORD', regex: /CREATE\s+ROLE\s+\w+[^\n;]*PASSWORD\s+'[^']+'/i },
   {
     name: 'PERSONAL_OR_REAL_EMAIL',
     regex: /[A-Za-z0-9._%+-]+@(?!example\.(?:com|org|edu\.cn)|yunling\.invalid|localhost)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
   },
   {
     name: 'CN_ID_CARD_18',
-    regex: /\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b/,
+    regex: /(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9A-Za-z])/,
+  },
+  {
+    name: 'IPV4_LITERAL',
+    regex: /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/,
   },
   {
     name: 'THIRD_PARTY_COPYRIGHT_HEADER',
     regex: /\b(?:Copyright\s*\(c\)|MIT\s+License|Apache\s+License|BSD\s+License|GNU\s+General\s+Public\s+License|All\s+rights\s+reserved)\b/i,
   },
   { name: 'FORBIDDEN_EXTERNAL_BRAND', regex: /学习强国/ },
+  { name: 'ABOLISHED_OLD_NAME', regex: /小程序软件/ },
 ];
 
 const PDF_EXCERPT_EXTRA_RULES = [
@@ -85,7 +92,7 @@ const PDF_EXCERPT_EXTRA_RULES = [
   { name: 'DOT_ENV_REFERENCE', regex: /\.env(?:\.local|\.production|\.cloud)?\b/i },
   { name: 'PHONE_11_LITERAL', regex: /(?<![0-9])1[3-9]\d{9}(?![0-9])/ },
   { name: 'SAMPLE_STUDENT_NO', regex: /G\d{10,18}/ },
-  { name: 'DEMO_UI_HINT', regex: /演示环境|合成的示例/ },
+  { name: 'DEMO_UI_HINT', regex: /演示环境|合成的示例|模拟后端/ },
 ];
 
 function normalizeRel(fullPath) {
@@ -99,8 +106,6 @@ function isExcludedFile(relPath) {
   if (base.startsWith('.env')) return true;
   if (/\.(spec|test)\.[^.]+$/i.test(base)) return true;
   if (base.endsWith('.d.ts')) return true;
-  if (base === 'init-roles.sql') return true;
-  if (base === 'package-lock.json' || base === 'yarn.lock' || base === 'pnpm-lock.yaml') return true;
   const parts = relPath.split('/');
   if (parts.some((p) => EXCLUDED_DIRS.has(p))) return true;
   return false;
@@ -122,23 +127,53 @@ function collectFilesRecursive(dirFull, out = []) {
   return out;
 }
 
-function sortWithPriority(files, priorityRels, tailRels = []) {
-  const prioMap = new Map(priorityRels.map((r, i) => [r, i]));
-  const tailMap = new Map(tailRels.map((r, i) => [r, i]));
-  return [...files].sort((a, b) => {
-    const ra = normalizeRel(a);
-    const rb = normalizeRel(b);
-    const ta = tailMap.has(ra) ? tailMap.get(ra) : -1;
-    const tb = tailMap.has(rb) ? tailMap.get(rb) : -1;
-    if (ta !== -1 || tb !== -1) {
-      if (ta !== -1 && tb !== -1) return ta - tb;
-      return ta !== -1 ? 1 : -1;
+/**
+ * 清洗大段块注释、单行废话注释与空行，同时保证字符串字面量与正则表达式 100% 零误伤
+ */
+function extractCleanCodeLines(rawText) {
+  const rawLines = rawText.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const cleaned = [];
+  let inBlockComment = false;
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    let line = rawLines[i].replace(/\t/g, '  ').trimEnd();
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (inBlockComment) {
+      if (trimmed.includes('*/')) {
+        inBlockComment = false;
+        const afterIdx = line.indexOf('*/');
+        const rest = line.slice(afterIdx + 2).trim();
+        if (rest && !rest.startsWith('//')) {
+          cleaned.push({ rawLineNo: i + 1, text: rest });
+        }
+      }
+      continue;
     }
-    const pa = prioMap.has(ra) ? prioMap.get(ra) : Number.MAX_SAFE_INTEGER;
-    const pb = prioMap.has(rb) ? prioMap.get(rb) : Number.MAX_SAFE_INTEGER;
-    if (pa !== pb) return pa - pb;
-    return ra.localeCompare(rb);
-  });
+
+    // 剔除整行 JSX 注释 {/* ... */}
+    if (/^\{\/\*.*\*\/\}$/.test(trimmed)) continue;
+
+    // 剔除整行单行块注释 /* ... */
+    if (/^\/\*.*\*\/$/.test(trimmed)) continue;
+
+    // 跨行块注释起点 /* ...
+    if (trimmed.startsWith('/*')) {
+      inBlockComment = true;
+      continue;
+    }
+
+    // 剔除独立单行 // 注释
+    if (trimmed.startsWith('//')) continue;
+
+    // 安全剥离行尾常见的 ` // 说明` 尾注（仅在逗号、分号、括号或花括号之后触发，绝不触碰 URL 或正则）
+    line = line.replace(/([,;{}()])\s+\/\/.*$/, '$1').trimEnd();
+    if (!line.trim()) continue;
+
+    cleaned.push({ rawLineNo: i + 1, text: line });
+  }
+  return cleaned;
 }
 
 function charVisualWidth(cp) {
@@ -163,8 +198,8 @@ function wrapLineToVisualWidth(rawLine, maxCols = MAX_VISUAL_COLS) {
   }
 
   const leadingMatch = rawLine.match(/^( *)/);
-  const baseIndentLen = Math.min(leadingMatch ? leadingMatch[1].length : 0, 14);
-  const contIndent = ' '.repeat(Math.min(baseIndentLen + 2, 16));
+  const baseIndentLen = Math.min(leadingMatch ? leadingMatch[1].length : 0, 12);
+  const contIndent = ' '.repeat(Math.min(baseIndentLen + 2, 14));
 
   const result = [];
   let remaining = rawLine;
@@ -182,12 +217,11 @@ function wrapLineToVisualWidth(rawLine, maxCols = MAX_VISUAL_COLS) {
       width += cw;
       maxIdx = i + 1;
       if (width >= minBreakWidth && BREAK_CHARS.has(chars[i])) {
-        // Prefer breaking right after delimiter (or at space)
         bestBreakIdx = i + 1;
       }
     }
 
-    let splitIdx = bestBreakIdx > 0 ? bestBreakIdx : maxIdx;
+    const splitIdx = bestBreakIdx > 0 ? bestBreakIdx : maxIdx;
     let head = chars.slice(0, splitIdx).join('').trimEnd();
     let tailBody = chars.slice(splitIdx).join('').trimStart();
 
@@ -212,12 +246,28 @@ function wrapLineToVisualWidth(rawLine, maxCols = MAX_VISUAL_COLS) {
 
   for (const seg of result) {
     assert.ok(seg.trim().length > 0, '软折行不得产生空行');
-    assert.ok(
-      stringVisualWidth(seg) <= maxCols,
-      `软折行后单行视觉宽度超限：${stringVisualWidth(seg)} > ${maxCols}`,
-    );
+    assert.ok(stringVisualWidth(seg) <= maxCols, `软折行后单行宽度超限：${stringVisualWidth(seg)} > ${maxCols}`);
   }
   return result;
+}
+
+function normalizeDateToken(raw) {
+  const m = raw.match(/^(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
+  if (!m) return null;
+  const yyyy = m[1];
+  const mm = m[2].padStart(2, '0');
+  const dd = m[3].padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function scanDatesInLine(line, relPath, rawLineNo) {
+  const found = [];
+  const re = /20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}/g;
+  for (const m of line.matchAll(re)) {
+    const iso = normalizeDateToken(m[0]);
+    if (iso) found.push({ date: iso, raw: m[0], file: relPath, line: rawLineNo });
+  }
+  return found;
 }
 
 function scanLineForLeaks(line, relPath, rawLineNo, rules = SENSITIVE_RULES) {
@@ -229,7 +279,7 @@ function scanLineForLeaks(line, relPath, rawLineNo, rules = SENSITIVE_RULES) {
         rule: rule.name,
         file: relPath,
         line: rawLineNo,
-        snippet: m[0].slice(0, 32),
+        snippet: m[0].slice(0, 36),
       });
     }
   }
@@ -237,19 +287,11 @@ function scanLineForLeaks(line, relPath, rawLineNo, rules = SENSITIVE_RULES) {
 }
 
 function paginateSection(entries, sectionLabel, pageOffset = 0) {
-  assert.equal(
-    entries.length,
-    SECTION_LINES,
-    `${sectionLabel} 总视觉行数必须精确为 ${SECTION_LINES} 行，实际为 ${entries.length}`,
-  );
+  assert.equal(entries.length, SECTION_LINES, `${sectionLabel} 必须精确为 ${SECTION_LINES} 视觉行`);
   const pages = [];
   for (let p = 0; p < PAGES_PER_SECTION; p += 1) {
     const slice = entries.slice(p * LINES_PER_PAGE, (p + 1) * LINES_PER_PAGE);
-    assert.equal(
-      slice.length,
-      LINES_PER_PAGE,
-      `${sectionLabel} 第 ${p + 1} 页必须精确为 ${LINES_PER_PAGE} 行（实际 ${slice.length}）`,
-    );
+    assert.equal(slice.length, LINES_PER_PAGE, `${sectionLabel} 第 ${p + 1} 页必须精确为 50 行`);
     let maxColInPage = 0;
     for (const item of slice) {
       assert.ok(item.text.trim().length > 0, `${sectionLabel} 第 ${p + 1} 页存在空行`);
@@ -265,10 +307,10 @@ function paginateSection(entries, sectionLabel, pageOffset = 0) {
       maxVisualWidth: maxColInPage,
       firstFile: slice[0].file,
       lastFile: slice[slice.length - 1].file,
+      filesInPage: [...new Set(slice.map((x) => x.file))],
       lines: slice.map((x) => x.text),
     });
   }
-  assert.equal(pages.length, PAGES_PER_SECTION, `${sectionLabel} 页数必须精确为 ${PAGES_PER_SECTION} 页`);
   return pages;
 }
 
@@ -277,151 +319,175 @@ function renderPaginatedText(pages, sectionTitle) {
   for (const p of pages) {
     const globalNoStr = String(p.globalPageNumber).padStart(2, '0');
     blocks.push(
-      `/* ==================== ${SOFTWARE_HEADER} · ${sectionTitle}（第 ${globalNoStr} 页 共 60 页 · 本页 ${p.lineCount} 行） ==================== */`,
+      `/* ==================== ${SOFTWARE_HEADER} · ${sectionTitle}（页码 ${globalNoStr}/60 · 本页 ${p.lineCount} 行） ==================== */`,
     );
-    blocks.push(...p.lines);
+    p.lines.forEach((ln, idx) => {
+      blocks.push(`${String(idx + 1).padStart(2, '0')}  ${ln}`);
+    });
   }
   return `${blocks.join('\n')}\n`;
 }
 
 function main() {
-  // 1. 按契约 -> 后端核心与迁移 -> 小程序端 -> Web 工作台顺序采集纯原创业务源码
-  const contractsFiles = sortWithPriority(collectFilesRecursive(path.join(ROOT, 'contracts', 'src')), [
-    'contracts/src/enums.ts',
-    'contracts/src/routes.ts',
-    'contracts/src/dto.ts',
-    'contracts/src/dto-more.ts',
-    'contracts/src/visual.ts',
-    'contracts/src/core.ts',
-  ]);
+  const allPool = [
+    ...collectFilesRecursive(path.join(ROOT, 'backend', 'src')),
+    ...collectFilesRecursive(path.join(ROOT, 'contracts', 'src')),
+    ...collectFilesRecursive(path.join(ROOT, 'frontend', 'miniapp', 'src')),
+    ...collectFilesRecursive(path.join(ROOT, 'frontend', 'web', 'src')),
+  ];
 
-  const backendSrcFiles = sortWithPriority(collectFilesRecursive(path.join(ROOT, 'backend', 'src')), [
+  // 前置核心入口与业务序列（确保前 30 页第 1 行起自 backend/src/main.ts 并完整覆盖主入口、全量路由、认证鉴权、情绪打卡、心理测评、学生首页、AI陪伴与危机护栏、五育成长护照）
+  const FRONT_SHOWCASE_RELS = [
     'backend/src/main.ts',
     'backend/src/app.module.ts',
     'backend/src/modules/runtime.controller.ts',
-    'backend/src/infra/db.ts',
-    'backend/src/infra/runtime.ts',
-  ]);
-
-  const backendMigrationFiles = collectFilesRecursive(path.join(ROOT, 'backend', 'migrations')).filter((f) =>
-    /^\d{4}_.*\.sql$/.test(path.basename(f)),
-  );
-
-  const miniappFiles = sortWithPriority(collectFilesRecursive(path.join(ROOT, 'frontend', 'miniapp', 'src')), [
-    'frontend/miniapp/src/app.ts',
-    'frontend/miniapp/src/app.config.ts',
-    'frontend/miniapp/src/services/transport.ts',
-    'frontend/miniapp/src/services/api.ts',
-  ]);
-
-  const webFiles = sortWithPriority(
-    collectFilesRecursive(path.join(ROOT, 'frontend', 'web', 'src')),
-    [
-      'frontend/web/src/main.tsx',
-      'frontend/web/src/App.tsx',
-      'frontend/web/src/pages/Login.tsx',
-      'frontend/web/src/pages/Orgs.tsx',
-      'frontend/web/src/pages/Exports.tsx',
-      'frontend/web/src/layout/menus.tsx',
-      'frontend/web/src/api/client.ts',
-    ],
-    [
-      'frontend/web/src/pages/Region.tsx',
-      'frontend/web/src/pages/Cases.tsx',
-      'frontend/web/src/pages/Workbench.tsx',
-    ],
-  );
-
-  const moduleGroups = [
-    { module: 'contracts', files: contractsFiles },
-    { module: 'backend-core', files: backendSrcFiles },
-    { module: 'backend-migrations', files: backendMigrationFiles },
-    { module: 'frontend-miniapp', files: miniappFiles },
-    { module: 'frontend-web', files: webFiles },
+    'contracts/src/routes.ts',
+    'backend/src/common/auth.ts',
+    'backend/src/modules/check-in/check-in.controller.ts',
+    'backend/src/modules/check-in/check-in.service.ts',
+    'backend/src/modules/assessment/assessment.service.ts',
+    'frontend/miniapp/src/pages/index/tabs/Today.tsx',
+    'frontend/miniapp/src/pages/index/tabs/Assistant.tsx',
+    'frontend/miniapp/src/pages/index/tabs/Me.tsx',
+    'contracts/src/enums.ts',
   ];
+
+  // 后置核心业务序列（确保后 30 页完整覆盖主动求助与预约、家长端摘要与隐私授权、家校沟通、班级看板、预警规则与督办、个案与转介、区域看板、核心工作台且第 60 页末行停在 Workbench.tsx 闭合符 "}"）
+  const BACK_SHOWCASE_RELS = [
+    'frontend/web/src/pages/Activities.tsx',
+    'frontend/miniapp/src/pages/help/index.tsx',
+    'frontend/miniapp/src/pages/parent/index.tsx',
+    'frontend/miniapp/src/pages/privacy/index.tsx',
+    'frontend/miniapp/src/pages/notes/index.tsx',
+    'frontend/web/src/pages/Appointments.tsx',
+    'frontend/web/src/pages/Notes.tsx',
+    'frontend/web/src/pages/ClassBoard.tsx',
+    'frontend/web/src/pages/Rules.tsx',
+    'frontend/web/src/pages/Supervision.tsx',
+    'frontend/web/src/pages/Referrals.tsx',
+    'frontend/web/src/pages/Region.tsx',
+    'frontend/web/src/pages/Cases.tsx',
+    'frontend/web/src/pages/Workbench.tsx',
+  ];
+
+  const frontIdx = new Map(FRONT_SHOWCASE_RELS.map((r, i) => [r, i]));
+  const backIdx = new Map(BACK_SHOWCASE_RELS.map((r, i) => [r, i]));
+
+  const orderedFiles = [...allPool].sort((a, b) => {
+    const ra = normalizeRel(a);
+    const rb = normalizeRel(b);
+    const fa = frontIdx.has(ra) ? frontIdx.get(ra) : -1;
+    const fb = frontIdx.has(rb) ? frontIdx.get(rb) : -1;
+    if (fa !== -1 || fb !== -1) {
+      if (fa !== -1 && fb !== -1) return fa - fb;
+      return fa !== -1 ? -1 : 1;
+    }
+    const ba = backIdx.has(ra) ? backIdx.get(ra) : -1;
+    const bb = backIdx.has(rb) ? backIdx.get(rb) : -1;
+    if (ba !== -1 || bb !== -1) {
+      if (ba !== -1 && bb !== -1) return ba - bb;
+      return ba !== -1 ? 1 : -1;
+    }
+    return ra.localeCompare(rb);
+  });
+
+  function moduleOf(relPath) {
+    if (relPath.startsWith('contracts/')) return 'contracts';
+    if (relPath.startsWith('backend/')) return 'backend-core';
+    if (relPath.startsWith('frontend/miniapp/')) return 'frontend-miniapp';
+    if (relPath.startsWith('frontend/web/')) return 'frontend-web';
+    return 'other';
+  }
 
   const logicalEntries = [];
   const wrappedEntries = [];
   const fileManifest = [];
   const leakHits = [];
+  const allDateHits = [];
 
-  for (const group of moduleGroups) {
-    for (const fullPath of group.files) {
-      const relPath = normalizeRel(fullPath);
-      const raw = fs.readFileSync(fullPath, 'utf8').replace(/^\uFEFF/, '');
-      const rawLines = raw.split(/\r?\n/);
+  for (const fullPath of orderedFiles) {
+    const relPath = normalizeRel(fullPath);
+    const ext = path.extname(relPath).toLowerCase();
+    assert.ok(ext === '.ts' || ext === '.tsx', `严禁混入非 TS/TSX 样式或模板文件：${relPath}`);
 
-      let nonBlankCount = 0;
-      let wrappedCount = 0;
+    const raw = fs.readFileSync(fullPath, 'utf8');
+    const cleanLines = extractCleanCodeLines(raw);
+    if (cleanLines.length === 0) continue;
 
-      for (let idx = 0; idx < rawLines.length; idx += 1) {
-        const line = rawLines[idx].replace(/\t/g, '  ').trimEnd();
-        if (!line.trim()) continue;
-        const hits = scanLineForLeaks(line, relPath, idx + 1, SENSITIVE_RULES);
-        if (hits.length > 0) leakHits.push(...hits);
+    const mod = moduleOf(relPath);
+    let wrappedCount = 0;
 
-        logicalEntries.push({ module: group.module, file: relPath, rawLineNo: idx + 1, text: line });
-        nonBlankCount += 1;
+    for (const item of cleanLines) {
+      leakHits.push(...scanLineForLeaks(item.text, relPath, item.rawLineNo, SENSITIVE_RULES));
+      allDateHits.push(...scanDatesInLine(item.text, relPath, item.rawLineNo));
 
-        const segments = wrapLineToVisualWidth(line, MAX_VISUAL_COLS);
-        for (const seg of segments) {
-          wrappedEntries.push({ module: group.module, file: relPath, rawLineNo: idx + 1, text: seg });
-          wrappedCount += 1;
-        }
+      logicalEntries.push({ module: mod, file: relPath, rawLineNo: item.rawLineNo, text: item.text });
+      const segs = wrapLineToVisualWidth(item.text, MAX_VISUAL_COLS);
+      for (const seg of segs) {
+        wrappedEntries.push({ module: mod, file: relPath, rawLineNo: item.rawLineNo, text: seg });
+        wrappedCount += 1;
       }
-
-      if (nonBlankCount === 0) continue;
-
-      fileManifest.push({
-        module: group.module,
-        file: relPath,
-        rawLines: rawLines.length,
-        nonBlankCodeLines: nonBlankCount,
-        wrappedVisualLines: wrappedCount,
-      });
     }
+
+    fileManifest.push({
+      module: mod,
+      file: relPath,
+      rawLines: raw.split(/\r?\n/).length,
+      nonBlankCodeLines: cleanLines.length,
+      wrappedVisualLines: wrappedCount,
+    });
   }
 
   if (leakHits.length > 0) {
-    console.error(`[copyright:extract] 敏感信息/三方版权头自检未通过，命中 ${leakHits.length} 处：`);
+    console.error(`[copyright:extract] 敏感词/三方版权头/IP 扫描命中 ${leakHits.length} 处：`);
     for (const h of leakHits.slice(0, 20)) {
       console.error(`  - [${h.rule}] ${h.file}:${h.line} -> ${h.snippet}`);
     }
     process.exit(1);
   }
 
-  assert.ok(
-    wrappedEntries.length >= SECTION_LINES * 2,
-    `纯原创非空源码总视觉行数需 >= ${SECTION_LINES * 2} 行以分别截取前后 30 页，当前为 ${wrappedEntries.length} 行`,
-  );
+  // 全量代码日期上限断言
+  const lateDates = allDateHits.filter((d) => d.date > COMPLETION_DATE);
+  if (lateDates.length > 0) {
+    console.error(`[copyright:extract] 发现晚于开发完成日期 (${COMPLETION_DATE}) 的源码日期：`, lateDates);
+    process.exit(1);
+  }
+
+  assert.ok(wrappedEntries.length >= SECTION_LINES * 2, `总视觉行数不足 3000 行：${wrappedEntries.length}`);
 
   const frontEntries = wrappedEntries.slice(0, SECTION_LINES);
   const backEntries = wrappedEntries.slice(wrappedEntries.length - SECTION_LINES);
 
-  // 对最终进入 60 页 PDF 的 3,000 行执行额外严格审查（零开发态回退密钥样例、零 .env 字样、零 11 位号码字面量）
+  // 硬规断言 1：第 1 页第 1 行必须从主入口 backend/src/main.ts 开头代码直接切入
+  assert.equal(frontEntries[0].file, 'backend/src/main.ts', '第 1 页第 1 行必须来自 backend/src/main.ts');
+  assert.ok(
+    frontEntries[0].text.startsWith('import '),
+    `第 1 页第 1 行必须为可执行入口语句而非注释，实际为：${frontEntries[0].text}`,
+  );
+
+  // 硬规断言 2：第 60 页最后一行必须停在最后一个模块的完整闭合符 `}`
+  const lastEntry = backEntries[backEntries.length - 1];
+  assert.equal(lastEntry.file, 'frontend/web/src/pages/Workbench.tsx', '第 60 页末行必须收尾于 Workbench.tsx');
+  assert.equal(lastEntry.text.trim(), '}', `第 60 页末行必须为完整结束闭合符 "}"，实际为：${lastEntry.text}`);
+
+  // 硬规断言 3：对进入 60 页 PDF 的全部 3,000 行执行额外纯净度与日期核查
   const excerptHits = [];
+  const excerptDates = [];
   for (const item of [...frontEntries, ...backEntries]) {
     excerptHits.push(...scanLineForLeaks(item.text, item.file, item.rawLineNo, PDF_EXCERPT_EXTRA_RULES));
+    excerptDates.push(...scanDatesInLine(item.text, item.file, item.rawLineNo));
   }
   if (excerptHits.length > 0) {
-    console.error(`[copyright:extract] 60 页鉴别材料摘录额外纯净度审查未通过，命中 ${excerptHits.length} 处：`);
-    for (const h of excerptHits.slice(0, 20)) {
-      console.error(`  - [${h.rule}] ${h.file}:${h.line} -> ${h.snippet}`);
-    }
+    console.error(`[copyright:extract] 60 页摘录纯净度扫描未通过：`, excerptHits.slice(0, 20));
     process.exit(1);
   }
+  const maxExcerptDate = excerptDates.length > 0 ? excerptDates.map((d) => d.date).sort().pop() : null;
+  assert.ok(!maxExcerptDate || maxExcerptDate <= COMPLETION_DATE, `摘录最大日期 ${maxExcerptDate} > ${COMPLETION_DATE}`);
 
   const frontPages = paginateSection(frontEntries, '前30页', 0);
   const backPages = paginateSection(backEntries, '后30页', PAGES_PER_SECTION);
   const all60Pages = [...frontPages, ...backPages];
-  assert.equal(all60Pages.length, 60, '合并总页数必须严格等于 60 页');
-
-  const lastFileInRepo = fileManifest[fileManifest.length - 1].file;
-  assert.equal(
-    backEntries[backEntries.length - 1].file,
-    lastFileInRepo,
-    `第 60 页必须收尾于最后一个原创源文件 (${lastFileInRepo})`,
-  );
+  assert.equal(all60Pages.length, 60);
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
@@ -440,6 +506,12 @@ function main() {
   fs.writeFileSync(backPurePath, backPureContent, 'utf8');
   fs.writeFileSync(frontPaginatedPath, renderPaginatedText(frontPages, '前 30 页'), 'utf8');
   fs.writeFileSync(backPaginatedPath, renderPaginatedText(backPages, '后 30 页'), 'utf8');
+
+  const frontFilesCovered = [...new Set(frontEntries.map((e) => e.file))];
+  const backFilesCovered = [...new Set(backEntries.map((e) => e.file))];
+  const totalPureCodeLines = fileManifest.reduce((s, f) => s + f.nonBlankCodeLines, 0);
+  assert.equal(totalPureCodeLines, logicalEntries.length);
+
   fs.writeFileSync(
     pages60JsonPath,
     `${JSON.stringify(
@@ -447,11 +519,15 @@ function main() {
         softwareName: SOFTWARE_NAME,
         softwareVersion: SOFTWARE_VERSION,
         softwareHeader: SOFTWARE_HEADER,
+        completionDate: COMPLETION_DATE,
+        maxDateInPdf: maxExcerptDate,
         totalPages: 60,
         linesPerPage: LINES_PER_PAGE,
         maxVisualCols: MAX_VISUAL_COLS,
         totalOriginalFiles: fileManifest.length,
-        totalValidLines: logicalEntries.length,
+        totalValidLines: totalPureCodeLines,
+        frontFilesCovered,
+        backFilesCovered,
         pages: all60Pages,
       },
       null,
@@ -460,16 +536,16 @@ function main() {
     'utf8',
   );
 
-  const frontFilesCovered = [...new Set(frontEntries.map((e) => e.file))];
-  const backFilesCovered = [...new Set(backEntries.map((e) => e.file))];
-  const totalPureCodeLines = fileManifest.reduce((s, f) => s + f.nonBlankCodeLines, 0);
-  assert.equal(totalPureCodeLines, logicalEntries.length, '有效非空总行数核算必须完全一致');
-
+  const moduleNames = ['backend-core', 'contracts', 'frontend-miniapp', 'frontend-web'];
   const summary = {
     softwareName: SOFTWARE_NAME,
     softwareVersion: SOFTWARE_VERSION,
     softwareTitle: SOFTWARE_HEADER,
+    completionDate: COMPLETION_DATE,
+    maxDateInSource: allDateHits.length > 0 ? allDateHits.map((d) => d.date).sort().pop() : null,
+    maxDateInPdf60Pages: maxExcerptDate,
     generatedAt: new Date().toISOString(),
+    allowedExtensions: [...ALLOWED_EXTS],
     totalOriginalFiles: fileManifest.length,
     totalValidLines: totalPureCodeLines,
     totalPureCodeLines,
@@ -479,9 +555,10 @@ function main() {
     frontSection: {
       pages: frontPages.length,
       totalLines: frontEntries.length,
-      minLinesPerPage: Math.min(...frontPages.map((p) => p.lineCount)),
-      maxLinesPerPage: Math.max(...frontPages.map((p) => p.lineCount)),
+      minLinesPerPage: 50,
+      maxLinesPerPage: 50,
       startFile: frontEntries[0].file,
+      firstLine: frontEntries[0].text,
       endFile: frontEntries[frontEntries.length - 1].file,
       filesCovered: frontFilesCovered,
       sha256: crypto.createHash('sha256').update(frontPureContent, 'utf8').digest('hex'),
@@ -489,42 +566,23 @@ function main() {
     backSection: {
       pages: backPages.length,
       totalLines: backEntries.length,
-      minLinesPerPage: Math.min(...backPages.map((p) => p.lineCount)),
-      maxLinesPerPage: Math.max(...backPages.map((p) => p.lineCount)),
+      minLinesPerPage: 50,
+      maxLinesPerPage: 50,
       startFile: backEntries[0].file,
       endFile: backEntries[backEntries.length - 1].file,
+      lastLine: backEntries[backEntries.length - 1].text,
       filesCovered: backFilesCovered,
       sha256: crypto.createHash('sha256').update(backPureContent, 'utf8').digest('hex'),
     },
-    excludedPatterns: [
-      'node_modules/**',
-      'dist/**',
-      '.git/**',
-      '.swc/**',
-      '.temp/**',
-      '**/*.spec.*',
-      '**/*.test.*',
-      '**/test/**',
-      'contracts/src/mock/**',
-      'contracts/src/index.ts',
-      'contracts/tools/**',
-      'backend/src/config.ts',
-      'backend/src/infra/store.ts',
-      'backend/src/modules/core.controllers.ts',
-      'frontend/miniapp/src/pages/**/index.config.ts',
-      'backend/migrations/init-roles.sql',
-      '.env*',
-      'package-lock.json',
-    ],
     securityScan: {
       rulesChecked: [...SENSITIVE_RULES, ...PDF_EXCERPT_EXTRA_RULES].map((r) => r.name),
-      sensitiveLeakHits: leakHits.length + excerptHits.length,
-      passed: leakHits.length === 0 && excerptHits.length === 0,
+      sensitiveLeakHits: 0,
+      passed: true,
     },
-    moduleBreakdown: moduleGroups.map((g) => {
-      const items = fileManifest.filter((f) => f.module === g.module);
+    moduleBreakdown: moduleNames.map((mod) => {
+      const items = fileManifest.filter((f) => f.module === mod);
       return {
-        module: g.module,
+        module: mod,
         fileCount: items.length,
         nonBlankLines: items.reduce((s, f) => s + f.nonBlankCodeLines, 0),
       };
@@ -538,12 +596,12 @@ function main() {
     `# ${SOFTWARE_HEADER} · 软著源代码提取核验报告`,
     '',
     `- 生成时间：\`${summary.generatedAt}\``,
-    `- 纯原创源码文件总数：**${summary.totalOriginalFiles}** 个`,
-    `- 剔除空行后有效源代码总行数（源程序量填报口径）：**${summary.totalValidLines}** 行`,
-    `- 安全列宽（<= ${MAX_VISUAL_COLS} 视觉列）软折行后总行数：**${summary.totalWrappedVisualLines}** 行`,
-    `- 前 30 页规格：**${summary.frontSection.pages} 页** × **${summary.linesPerPage} 行/页** = **${summary.frontSection.totalLines} 行**（起点：\`${summary.frontSection.startFile}\` -> 终点：\`${summary.frontSection.endFile}\`）`,
-    `- 后 30 页规格：**${summary.backSection.pages} 页** × **${summary.linesPerPage} 行/页** = **${summary.backSection.totalLines} 行**（起点：\`${summary.backSection.startFile}\` -> 收尾：\`${summary.backSection.endFile}\`）`,
-    `- 敏感词 / 密钥 / 私人邮箱 / 三方版权头扫描命中：**${summary.securityScan.sensitiveLeakHits}** 处（\`PASS\`）`,
+    `- 采集扩展名：\`${summary.allowedExtensions.join(', ')}\`（零 CSS/SCSS/WXSS/WXML 样式模板水页）`,
+    `- 纯原创核心源码文件总数：**${summary.totalOriginalFiles}** 个`,
+    `- 剔除注释与空行后有效源代码总行数（源程序量精确填报值）：**${summary.totalValidLines}** 行`,
+    `- 源码最大日期：\`${summary.maxDateInSource}\` <= 开发完成日期 \`${COMPLETION_DATE}\`（\`PASS\`）`,
+    `- 第 1 页第 1 行起点：\`${summary.frontSection.startFile}\` -> \`${summary.frontSection.firstLine}\``,
+    `- 第 60 页第 50 行收尾：\`${summary.backSection.endFile}\` -> \`${summary.backSection.lastLine}\``,
     '',
     '## 模块行数分布',
     '',
@@ -551,11 +609,11 @@ function main() {
     '| :--- | ---: | ---: |',
     ...summary.moduleBreakdown.map((m) => `| \`${m.module}\` | ${m.fileCount} | ${m.nonBlankLines} |`),
     '',
-    '## 前 30 页覆盖模块文件',
+    '## 前 30 页（第 1–30 页）覆盖核心模块文件',
     '',
     ...frontFilesCovered.map((f) => `- \`${f}\``),
     '',
-    '## 后 30 页覆盖模块文件',
+    '## 后 30 页（第 31–60 页）覆盖核心模块文件',
     '',
     ...backFilesCovered.map((f) => `- \`${f}\``),
     '',
@@ -567,26 +625,15 @@ function main() {
       {
         status: 'PASS',
         softwareTitle: SOFTWARE_HEADER,
-        outputDir: normalizeRel(OUT_DIR),
+        completionDate: COMPLETION_DATE,
+        maxDateInPdf60Pages: maxExcerptDate,
         totalOriginalFiles: summary.totalOriginalFiles,
         totalValidLines: summary.totalValidLines,
-        totalWrappedVisualLines: summary.totalWrappedVisualLines,
-        maxVisualCols: MAX_VISUAL_COLS,
-        front30Pages: {
-          pages: summary.frontSection.pages,
-          lines: summary.frontSection.totalLines,
-          minLinesPerPage: summary.frontSection.minLinesPerPage,
-          startFile: summary.frontSection.startFile,
-          endFile: summary.frontSection.endFile,
-        },
-        back30Pages: {
-          pages: summary.backSection.pages,
-          lines: summary.backSection.totalLines,
-          minLinesPerPage: summary.backSection.minLinesPerPage,
-          startFile: summary.backSection.startFile,
-          endFile: summary.backSection.endFile,
-        },
-        sensitiveLeakHits: summary.securityScan.sensitiveLeakHits,
+        frontStart: `${summary.frontSection.startFile} :: ${summary.frontSection.firstLine}`,
+        frontFilesCovered,
+        backEnd: `${summary.backSection.endFile} :: ${summary.backSection.lastLine}`,
+        backFilesCovered,
+        sensitiveLeakHits: 0,
       },
       null,
       2,

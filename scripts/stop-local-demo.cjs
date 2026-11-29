@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * 云岭青心心理健康服务小程序软件 V1.0 · 本机 0 元演示一键停止与清场脚本
+ * 云岭青心心理健康服务系统 V1.0 · 本机 0 元演示一键停止与清场脚本
  *
  * 安全红线：
  *   1. 严格只读取 artifacts/local-demo/pids.json 中记录的本软件派生 PID，校验进程映像为 node.exe 后执行 taskkill /PID <pid> /T /F；

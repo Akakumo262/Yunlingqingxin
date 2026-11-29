@@ -2,14 +2,13 @@
 'use strict';
 
 /**
- * 云岭青心心理健康服务小程序软件 V1.0 · 软著源代码鉴别材料终版 60 页 PDF 生成脚本
+ * 云岭青心心理健康服务系统 V1.0 · 软著源代码鉴别材料终版 60 页 PDF 生成脚本
  *
- * 流程：
- *   1. 调用 scripts/export-copyright-source.cjs 生成经安全列宽（<=88 视觉列）软折行与零泄漏扫描的 60 页数据；
- *   2. 生成精确 A4 定高分页 HTML（Consolas + Microsoft YaHei 等宽清晰混排，每页精确 50 行代码，
- *      页眉「云岭青心心理健康服务小程序软件 V1.0」，页脚「第 N 页 共 60 页」）；
- *   3. 调用本机 Chrome Headless 渲染矢量可选中文本 PDF 至 deliverables/copyright-v1.0/01-源代码-云岭青心心理健康服务小程序软件-V1.0.pdf；
- *   4. 自动运行 scripts/verify-copyright-code-pdf.py 执行 PyMuPDF 硬指标校验并输出第 1/30/31/60 页 150 DPI PNG 供视觉终检。
+ * 2025–2026 版权中心排版规范：
+ *   1. 页眉左侧：严格打印「云岭青心心理健康服务系统 V1.0」；
+ *   2. 页眉右上角：严格打印连续页码「1」~「60」；
+ *   3. 正文左侧带清晰等宽行号「01」~「50」，右侧为 Consolas + Microsoft YaHei 等宽业务代码；
+ *   4. 输出新文件名：deliverables/copyright-v1.0/01-源代码-云岭青心心理健康服务系统-V1.0.pdf（自动清理废止旧文件）。
  */
 
 const assert = require('node:assert/strict');
@@ -23,10 +22,8 @@ const PAGES_JSON = path.join(ROOT, 'artifacts', 'copyright', 'pages-60.json');
 const QA_DIR = path.join(ROOT, 'artifacts', 'copyright-v1.0-qa');
 const HTML_PATH = path.join(QA_DIR, 'source-code-60pages.html');
 const DELIVERABLE_DIR = path.join(ROOT, 'deliverables', 'copyright-v1.0');
-const OUTPUT_PDF = path.join(
-  DELIVERABLE_DIR,
-  '01-源代码-云岭青心心理健康服务小程序软件-V1.0.pdf',
-);
+const OUTPUT_PDF = path.join(DELIVERABLE_DIR, '01-源代码-云岭青心心理健康服务系统-V1.0.pdf');
+const LEGACY_PDF = path.join(DELIVERABLE_DIR, '01-源代码-云岭青心心理健康服务小程序软件-V1.0.pdf');
 
 const BROWSER_CANDIDATES = [
   process.env.CHROME_BIN,
@@ -40,7 +37,7 @@ function resolveBrowser() {
   for (const p of BROWSER_CANDIDATES) {
     if (fs.existsSync(p)) return p;
   }
-  throw new Error('未找到本机 Chrome 或 Edge 可执行文件，可通过环境变量 CHROME_BIN 指定路径');
+  throw new Error('未找到本机 Chrome 或 Edge 可执行文件');
 }
 
 function escapeHtml(str) {
@@ -55,19 +52,24 @@ function buildHtml(data) {
   assert.equal(data.pages.length, 60, '输入分页数据必须精确包含 60 页');
   const pageSections = data.pages.map((p, idx) => {
     const pageNo = idx + 1;
-    assert.equal(p.globalPageNumber, pageNo, `页码顺序异常：期望 ${pageNo}，实际 ${p.globalPageNumber}`);
+    assert.equal(p.globalPageNumber, pageNo);
     assert.equal(p.lines.length, 50, `第 ${pageNo} 页代码行数必须精确为 50 行`);
     const linesHtml = p.lines
-      .map((line) => `<div class="cl">${escapeHtml(line)}</div>`)
+      .map((line, lineIdx) => {
+        const lnStr = String(lineIdx + 1).padStart(2, '0');
+        return `<div class="row"><span class="ln">${lnStr}</span><span class="ct">${escapeHtml(line)}</span></div>`;
+      })
       .join('\n');
     const isLast = pageNo === 60;
     return [
       `<section class="sheet${isLast ? ' last-sheet' : ''}">`,
-      `  <header class="hdr">${escapeHtml(data.softwareHeader)}</header>`,
+      `  <header class="hdr">`,
+      `    <span class="hdr-title">${escapeHtml(data.softwareHeader)}</span>`,
+      `    <span class="hdr-pno">${pageNo}</span>`,
+      `  </header>`,
       `  <main class="code-box">`,
       linesHtml,
       `  </main>`,
-      `  <footer class="ftr">第 ${pageNo} 页 共 60 页</footer>`,
       `</section>`,
     ].join('\n');
   });
@@ -92,16 +94,16 @@ function buildHtml(data) {
   html, body {
     width: 210mm;
     background: #ffffff;
-    color: #111827;
-    font-family: Consolas, "Microsoft YaHei", "DengXian", monospace;
+    color: #0f172a;
+    font-family: Consolas, "Microsoft YaHei", monospace;
   }
   .sheet {
     width: 210mm;
     height: 297mm;
-    padding: 11mm 14mm 10mm 14mm;
+    padding: 11mm 13mm 11mm 13mm;
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+    justify-content: flex-start;
     overflow: hidden;
     page-break-after: always;
     break-after: page;
@@ -111,44 +113,62 @@ function buildHtml(data) {
     break-after: auto;
   }
   .hdr {
-    height: 7.5mm;
-    line-height: 6mm;
+    height: 8mm;
+    padding-bottom: 1.8mm;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 0.3mm solid #64748b;
+    flex-shrink: 0;
+  }
+  .hdr-title {
     font-family: "Microsoft YaHei", Consolas, sans-serif;
     font-size: 9.5pt;
     font-weight: 600;
-    color: #1f2937;
-    text-align: center;
-    border-bottom: 0.3mm solid #94a3b8;
-    letter-spacing: 0.2pt;
-    flex-shrink: 0;
+    color: #1e293b;
+    letter-spacing: 0.15pt;
+  }
+  .hdr-pno {
+    font-family: Consolas, "Microsoft YaHei", monospace;
+    font-size: 9.5pt;
+    font-weight: 600;
+    color: #1e293b;
   }
   .code-box {
     flex: 1 1 auto;
-    padding-top: 2.2mm;
-    padding-bottom: 1.5mm;
+    padding-top: 2.5mm;
     display: flex;
     flex-direction: column;
     justify-content: flex-start;
     overflow: hidden;
   }
-  .cl {
-    height: 4.98mm;
-    line-height: 4.98mm;
+  .row {
+    height: 5.22mm;
+    line-height: 5.22mm;
+    display: flex;
+    flex-direction: row;
+    align-items: baseline;
+    overflow: hidden;
+  }
+  .ln {
+    width: 7.5mm;
+    padding-right: 2.2mm;
+    margin-right: 2.5mm;
+    text-align: right;
+    font-family: Consolas, monospace;
+    font-size: 8pt;
+    color: #64748b;
+    border-right: 0.2mm solid #cbd5e1;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .ct {
     font-family: Consolas, "Microsoft YaHei", monospace;
     font-size: 8.5pt;
     color: #0f172a;
     white-space: pre;
     overflow: hidden;
-  }
-  .ftr {
-    height: 7mm;
-    line-height: 6.5mm;
-    font-family: "Microsoft YaHei", Consolas, sans-serif;
-    font-size: 9pt;
-    color: #334155;
-    text-align: center;
-    border-top: 0.25mm solid #cbd5e1;
-    flex-shrink: 0;
   }
 </style>
 </head>
@@ -160,7 +180,12 @@ ${pageSections.join('\n')}
 }
 
 function main() {
-  console.log('[copyright:pdf] 1/4 提取并清洗原创业务源代码...');
+  if (fs.existsSync(LEGACY_PDF)) {
+    fs.unlinkSync(LEGACY_PDF);
+    console.log('[copyright:pdf] 已删除废止旧文件名 PDF');
+  }
+
+  console.log('[copyright:pdf] 1/4 提取并清洗原创 TypeScript 核心源代码...');
   execFileSync(process.execPath, [path.join(__dirname, 'export-copyright-source.cjs')], {
     cwd: ROOT,
     stdio: 'inherit',
@@ -170,7 +195,7 @@ function main() {
   fs.mkdirSync(QA_DIR, { recursive: true });
   fs.mkdirSync(DELIVERABLE_DIR, { recursive: true });
 
-  console.log('[copyright:pdf] 2/4 生成 A4 60 页定高排版 HTML...');
+  console.log('[copyright:pdf] 2/4 生成带左侧行号与右上角连续页码的 A4 60 页 HTML...');
   const html = buildHtml(data);
   fs.writeFileSync(HTML_PATH, html, 'utf8');
 
@@ -202,12 +227,12 @@ function main() {
   try {
     fs.rmSync(profileDir, { recursive: true, force: true });
   } catch {
-    // ignore cleanup lock
+    // ignore
   }
 
   assert.ok(fs.existsSync(OUTPUT_PDF), `PDF 未生成：${OUTPUT_PDF}`);
 
-  console.log('[copyright:pdf] 4/4 执行 PyMuPDF 硬指标核验与抽页 PNG 渲染...');
+  console.log('[copyright:pdf] 4/4 执行 PyMuPDF 2026 硬规全量校验与抽页 PNG 渲染...');
   execFileSync('python', [path.join(__dirname, 'verify-copyright-code-pdf.py')], {
     cwd: ROOT,
     stdio: 'inherit',

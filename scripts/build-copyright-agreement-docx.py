@@ -1,14 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-生成并严格校验《04-合作开发协议模板.docx》（标准 OOXML Word 文档）
-
-特点：
-  1. 零第三方库依赖，直接输出符合 ECMA-376 / ISO-29500 标准的纯正 OOXML (.docx)；
-  2. 预设标准 A4 纸张（210mm × 297mm，w=11906 DXA, h=16838 DXA），页边距上下 22mm、左右 25mm，
-     精确控制 2 页内排版端正，可直接用 Microsoft Word / WPS Office 打开填写、打印签字上传；
-  3. 显式声明 w:tblW / w:tblGrid / w:tcW 表格几何宽度、单元格内边距与宋体/微软雅黑双字体映射；
-  4. 生成后自动使用 zipfile.testzip() + xml.etree.ElementTree 全量解析校验所有 XML 部件及中文字段完整性。
+生成并严格校验《04-合作开发协议模板.docx》（标准 OOXML Word 文档，对齐《云岭青心心理健康服务系统 V1.0》与 2026 版权中心手签/日期硬规）
 """
 
 from __future__ import annotations
@@ -32,7 +25,7 @@ R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 def rpr_xml(
     font_cn: str = "宋体",
     font_en: str = "Times New Roman",
-    size_half_pt: int = 21,  # 五号 10.5pt = 21
+    size_half_pt: int = 21,
     bold: bool = False,
     color: str = "111827",
 ) -> str:
@@ -56,15 +49,15 @@ def run_xml(
     bold: bool = False,
     color: str = "111827",
 ) -> str:
-    return f"<w:r>{rpr_xml(font_cn, font_en, size_half_pt, bold, color)}<w:t xml:space=\"preserve\">{escape(text)}</w:t></w:r>"
+    return f'<w:r>{rpr_xml(font_cn, font_en, size_half_pt, bold, color)}<w:t xml:space="preserve">{escape(text)}</w:t></w:r>'
 
 
 def para_xml(
     runs: list[str],
     align: str = "both",
-    before_dxa: int = 60,
-    after_dxa: int = 60,
-    line_dxa: int = 340,
+    before_dxa: int = 50,
+    after_dxa: int = 50,
+    line_dxa: int = 330,
     first_line_dxa: int = 0,
     keep_next: bool = False,
     bottom_border: bool = False,
@@ -91,11 +84,11 @@ def para_xml(
 
 def heading_xml(title: str) -> str:
     return para_xml(
-        [run_xml(title, font_cn="微软雅黑", font_en="Segoe UI", size_half_pt=23, bold=True, color="0F172A")],
+        [run_xml(title, font_cn="微软雅黑", font_en="Segoe UI", size_half_pt=22, bold=True, color="0F172A")],
         align="left",
-        before_dxa=160,
-        after_dxa=70,
-        line_dxa=320,
+        before_dxa=140,
+        after_dxa=60,
+        line_dxa=310,
         keep_next=True,
     )
 
@@ -104,9 +97,9 @@ def body_para(text: str, indent: bool = True) -> str:
     return para_xml(
         [run_xml(text, font_cn="宋体", font_en="Times New Roman", size_half_pt=21)],
         align="both",
-        before_dxa=40,
-        after_dxa=50,
-        line_dxa=340,
+        before_dxa=35,
+        after_dxa=45,
+        line_dxa=330,
         first_line_dxa=420 if indent else 0,
     )
 
@@ -127,7 +120,7 @@ def table_xml(col_widths: list[int], rows: list[list[tuple[str, bool, str]]], he
                 align=align,
                 before_dxa=40,
                 after_dxa=40,
-                line_dxa=300,
+                line_dxa=290,
             )
             tc_list.append(
                 f"<w:tc>"
@@ -156,9 +149,9 @@ def table_xml(col_widths: list[int], rows: list[list[tuple[str, bool, str]]], he
         f'<w:insideV w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
         f"</w:tblBorders>"
         f"<w:tblCellMar>"
-        f'<w:top w:w="80" w:type="dxa"/>'
+        f'<w:top w:w="75" w:type="dxa"/>'
         f'<w:left w:w="120" w:type="dxa"/>'
-        f'<w:bottom w:w="80" w:type="dxa"/>'
+        f'<w:bottom w:w="75" w:type="dxa"/>'
         f'<w:right w:w="120" w:type="dxa"/>'
         f"</w:tblCellMar>"
         f"</w:tblPr>"
@@ -169,16 +162,14 @@ def table_xml(col_widths: list[int], rows: list[list[tuple[str, bool, str]]], he
 
 
 def build_document_xml() -> str:
-    # A4 width 11906 DXA - left 1418 - right 1418 = 9070 DXA usable width
     blocks: list[str] = []
 
-    # 标题区
     blocks.append(
         para_xml(
             [run_xml("计算机软件合作开发与著作权归属协议", font_cn="微软雅黑", font_en="Segoe UI", size_half_pt=32, bold=True, color="0F172A")],
             align="center",
-            before_dxa=40,
-            after_dxa=80,
+            before_dxa=30,
+            after_dxa=70,
             line_dxa=380,
             keep_next=True,
         )
@@ -187,7 +178,7 @@ def build_document_xml() -> str:
         para_xml(
             [
                 run_xml(
-                    "（适用于《云岭青心心理健康服务小程序软件》V1.0 计算机软件著作权合作开发登记）",
+                    "（适用于《云岭青心心理健康服务系统》V1.0 计算机软件著作权合作开发登记）",
                     font_cn="微软雅黑",
                     font_en="Segoe UI",
                     size_half_pt=19,
@@ -196,13 +187,12 @@ def build_document_xml() -> str:
             ],
             align="center",
             before_dxa=0,
-            after_dxa=140,
+            after_dxa=120,
             line_dxa=280,
             bottom_border=True,
         )
     )
 
-    # 合作各方信息表（总宽 9070 DXA）
     party_rows = [
         [("合作方身份", True, "center"), ("姓名 / 单位名称", True, "center"), ("身份证号 / 统一社会信用代码", True, "center"), ("联系地址与电话", True, "center")],
         [
@@ -221,11 +211,11 @@ def build_document_xml() -> str:
     blocks.append(table_xml([1650, 1820, 2500, 3100], party_rows))
     blocks.append(
         para_xml(
-            [run_xml("注：如合作开发人超过 2 人，可按上表格式顺延增列丙方、丁方信息并在文末共同签署；若为 1 人独立开发则无需提交本协议。", size_half_pt=18, color="475569")],
+            [run_xml("注：如合作开发人超过 2 人，可按上表格式顺延增列丙方、丁方并在文末共同亲笔手签；若为 1 人独立开发则无需提交本协议。", size_half_pt=18, color="475569")],
             align="left",
-            before_dxa=60,
-            after_dxa=80,
-            line_dxa=280,
+            before_dxa=50,
+            after_dxa=70,
+            line_dxa=270,
         )
     )
 
@@ -238,12 +228,12 @@ def build_document_xml() -> str:
     blocks.append(heading_xml("第一条  合作开发软件名称与项目概况"))
     blocks.append(
         body_para(
-            "1. 软件全称：云岭青心心理健康服务小程序软件；软件简称：云岭青心；版本号：V1.0。"
+            "1. 软件全称：云岭青心心理健康服务系统；版本号：V1.0（统一标识：云岭青心心理健康服务系统 V1.0；软件简称：留空不设，或与登记申请表保持一致）。"
         )
     )
     blocks.append(
         body_para(
-            "2. 软件功能与架构概述：本软件系面向中小学师生、家长及教育管理与社会协同人员的心理健康成长支持与家校社协同软件系统，由微信小程序端（学生端与家长端）、Web 辅导员/教师与管理工作台以及 Node.js/PostgreSQL 后端业务服务共同组成。"
+            "2. 软件功能与架构概述：本软件系面向中小学师生、家长及教育管理与社会协同人员的心理健康成长支持与家校社协同软件系统，由移动端（学生端与家长端）、Web 管理工作台（教师、心理教师与治理端）以及 Node.js/PostgreSQL 后端业务服务共同组成。"
         )
     )
 
@@ -255,24 +245,24 @@ def build_document_xml() -> str:
     )
     blocks.append(
         body_para(
-            "2. 乙方主要承担：[填写乙方分工，如：微信小程序学生端与家长端界面研发、Web 教师与管理工作台组件实现及技术文档整理]。"
+            "2. 乙方主要承担：[填写乙方分工，如：移动端学生与家长交互模块研发、Web 教师与管理工作台组件实现及技术文档整理]。"
         )
     )
     blocks.append(
         body_para(
-            "3. 开发完成日期：合作各方确认《云岭青心心理健康服务小程序软件》V1.0 于 [填写年份，如 2026] 年 [填写月份，如 11] 月 [填写日期，如 25] 日全部研发与测试完成（须与版权中心网报申请表“开发完成日期”保持一致）。"
+            "3. 开发完成日期：合作各方确认《云岭青心心理健康服务系统》V1.0 于 [填写年份，如 2026] 年 [填写月份，如 11] 月 [填写日期，如 26] 日全部研发与测试完成（须与版权中心网报申请表“开发完成日期”完全一致，且本协议签署日期必须严格早于该开发完成日期）。"
         )
     )
 
     blocks.append(heading_xml("第三条  软件著作权归属与行使规则"))
     blocks.append(
         body_para(
-            "1. 共有权属确认：合作各方一致同意，《云岭青心心理健康服务小程序软件》V1.0 的源程序、目标程序、数据库结构及全部配套文档的计算机软件著作权由合作各方共同享有，权利取得方式为原始取得，权利范围为全部权利（含发表权、署名权、修改权、复制权、发行权、出租权、信息网络传播权、翻译权及应当由软件著作权人享有的其他权利）。"
+            "1. 共有权属确认：合作各方一致同意，《云岭青心心理健康服务系统》V1.0 的源程序、目标程序、数据库结构及全部配套文档的计算机软件著作权由合作各方共同享有，权利取得方式为原始取得，权利范围为全部权利（含发表权、署名权、修改权、复制权、发行权、出租权、信息网络传播权、翻译权及应当由软件著作权人享有的其他权利）。"
         )
     )
     blocks.append(
         body_para(
-            "2. 权益比例约定：合作各方约定按以下方式共有（填写时保留适用项）：甲方享有 [填写权属比例%]、乙方享有 [填写权属比例%]（合计 100%）；或约定由合作各方共同共有、不作份额分割，署名顺序依次为：[填写甲方姓名]、[填写乙方姓名]。"
+            "2. 权益比例约定：合作各方约定按以下方式共有（填写时保留适用项）：甲方享有 [填写权属比例%]、乙方享有 [填写权属比例%]（合计 100%）；或约定由合作各方共同共有、不作份额分割，登记证书署名顺序依次为：[填写甲方姓名]、[填写乙方姓名]。"
         )
     )
     blocks.append(
@@ -284,14 +274,14 @@ def build_document_xml() -> str:
     blocks.append(heading_xml("第四条  著作权登记办理与费用承担"))
     blocks.append(
         body_para(
-            "合作各方一致同意向中国版权保护中心共同申请办理《云岭青心心理健康服务小程序软件》V1.0 计算机软件著作权登记，并委托 [填写经办合作方姓名] 负责在线填报、材料上传及电子证书领取，其余合作方积极配合完成实名认证与签章确认。软件著作权登记官方受理费为 0 元；如产生打印或邮寄等必要工本费，由 [填写费用承担方式，如：合作各方平均分担]。"
+            "合作各方一致同意向中国版权保护中心共同申请办理《云岭青心心理健康服务系统》V1.0 计算机软件著作权登记，共同享有官方核发的 PDF 电子登记证书权益，并委托 [填写经办合作方姓名] 负责在线填报 2026 新版申请表、上传材料及下载电子证书，其余合作方积极配合完成实名认证与签章页亲笔手签。官方受理费为 0 元；必要打印扫描工本费由 [填写费用承担方式，如：合作各方平均分担]。"
         )
     )
 
     blocks.append(heading_xml("第五条  原创性承诺、违约责任与争议解决"))
     blocks.append(
         body_para(
-            "1. 合作各方均保证各自编写的代码与文档系独立原创，不侵犯任何第三方知识产权或合法权益，且不含任何真实学生个人隐私或敏感密钥。如因一方违约导致第三方索赔，由违约方独立承担责任并赔偿守约方损失。"
+            "1. 合作各方均保证各自编写的代码与文档系独立原创，不侵犯任何第三方知识产权或合法权益，且不含任何真实学生个人隐私或敏感密钥。如因一方违约导致他方受损，由违约方独立承担责任并赔偿守约方损失。"
         )
     )
     blocks.append(
@@ -303,40 +293,48 @@ def build_document_xml() -> str:
     blocks.append(heading_xml("第六条  协议生效与份数"))
     blocks.append(
         body_para(
-            "本协议自全体合作开发人亲笔签字（或盖章）之日起生效（签署日期应早于或等于本软件开发完成日期）。本协议一式 [填写份数，如：叁] 份，合作各方各执壹份，提交中国版权保护中心软件著作权登记备案壹份，具有同等法律效力。"
+            "本协议自全体合作开发人亲笔手写签名（或单位盖章）之日起生效。本协议一式 [填写份数，如：叁] 份，合作各方各执壹份，彩色扫描上传中国版权保护中心登记系统备案壹份，具有同等法律效力。"
         )
     )
 
     blocks.append(
         para_xml(
-            [run_xml("全体合作开发人签署栏（请使用黑色签字笔正楷亲笔签名）", font_cn="微软雅黑", size_half_pt=21, bold=True)],
+            [
+                run_xml(
+                    "【重要签署提醒】[签署日期须严格早于开发完成日期，全体著作权人亲笔手写签名后彩色扫描为 PDF]",
+                    font_cn="微软雅黑",
+                    size_half_pt=20,
+                    bold=True,
+                    color="B91C1C",
+                )
+            ],
             align="left",
-            before_dxa=160,
-            after_dxa=80,
-            line_dxa=300,
+            before_dxa=130,
+            after_dxa=70,
+            line_dxa=290,
             keep_next=True,
         )
     )
 
     sign_rows = [
-        [("合作方身份", True, "center"), ("亲笔签名（单位加盖公章）", True, "center"), ("签署日期", True, "center")],
+        [("合作方身份", True, "center"), ("亲笔手写签名（严禁电子P图代签；单位加盖公章）", True, "center"), ("签署日期（须严格早于开发完成日期）", True, "center")],
         [
             ("甲方（合作方一）", True, "center"),
-            ("签名：__________________________", False, "left"),
+            ("亲笔签名：__________________________", False, "left"),
             ("[填写年] 年 [填写月] 月 [填写日] 日", False, "center"),
         ],
         [
             ("乙方（合作方二）", True, "center"),
-            ("签名：__________________________", False, "left"),
+            ("亲笔签名：__________________________", False, "left"),
             ("[填写年] 年 [填写月] 月 [填写日] 日", False, "center"),
         ],
     ]
-    blocks.append(table_xml([2070, 4200, 2800], sign_rows))
+    blocks.append(table_xml([1900, 4270, 2900], sign_rows))
 
     sect_pr = (
         "<w:sectPr>"
         '<w:pgSz w:w="11906" w:h="16838"/>'
-        '<w:pgMar w:top="1247" w:right="1418" w:bottom="1247" w:left="1418" w:header="720" w:footer="720" w:gutter="0"/>'
+        '<w:pgMar w:top="1190" w:right="1418" w:bottom="1190" w:left="1418" w:header="720" w:footer="720" w:gutter="0"/>'
         '<w:docGrid w:type="lines" w:linePitch="312"/>'
         "</w:sectPr>"
     )
@@ -391,7 +389,7 @@ STYLES_XML = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     </w:rPrDefault>
     <w:pPrDefault>
       <w:pPr>
-        <w:spacing w:after="60" w:line="340" w:lineRule="auto"/>
+        <w:spacing w:after="50" w:line="330" w:lineRule="auto"/>
       </w:pPr>
     </w:pPrDefault>
   </w:docDefaults>
@@ -437,7 +435,7 @@ def build_core_xml() -> str:
   xmlns:dc="http://purl.org/dc/elements/1.1/"
   xmlns:dcterms="http://purl.org/dc/terms/"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
-  <dc:title>计算机软件合作开发与著作权归属协议（云岭青心心理健康服务小程序软件 V1.0）</dc:title>
+  <dc:title>计算机软件合作开发与著作权归属协议（云岭青心心理健康服务系统 V1.0）</dc:title>
   <dc:creator>[填写著作权人姓名]</dc:creator>
   <dcterms:created xsi:type="dcterms:W3CDTF">{now_iso}</dcterms:created>
   <dcterms:modified xsi:type="dcterms:W3CDTF">{now_iso}</dcterms:modified>
@@ -471,19 +469,20 @@ def verify_ooxml(docx_path: Path) -> dict[str, object]:
 
         for name in names:
             if name.endswith(".xml") or name.endswith(".rels"):
-                raw = zf.read(name)
-                ET.fromstring(raw)  # 确保严格合法 XML
+                ET.fromstring(zf.read(name))
 
         doc_root = ET.fromstring(zf.read("word/document.xml"))
         all_text = "".join(el.text or "" for el in doc_root.iter(f"{{{W_NS}}}t"))
+        assert "小程序软件" not in all_text, "DOCX 中残留已废止旧名称“小程序软件”"
         required_phrases = [
             "计算机软件合作开发与著作权归属协议",
-            "云岭青心心理健康服务小程序软件",
+            "云岭青心心理健康服务系统",
             "V1.0",
             "[填写合作方一姓名]",
             "[填写合作方二姓名]",
             "[填写身份证号码]",
             "[填写权属比例%]",
+            "[签署日期须严格早于开发完成日期，全体著作权人亲笔手写签名后彩色扫描为 PDF]",
             "中国版权保护中心",
             "原始取得",
             "全部权利",
