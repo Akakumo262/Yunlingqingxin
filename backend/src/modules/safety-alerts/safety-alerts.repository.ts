@@ -119,6 +119,7 @@ export class SafetyAlertsRepository {
         ? cryptoOrKey
         : new CryptoEnvelopeService(cryptoOrKey);
     this.seedMemoryRules(fixtures.TENANT_ID);
+    this.seedMemoryDemoObservations(fixtures.TENANT_ID);
     for (const sv of fixtures.SUPERVISIONS) {
       this.supervision.push({
         id: sv.id,
@@ -137,6 +138,42 @@ export class SafetyAlertsRepository {
 
   private k(tenant: string, id: string) {
     return `${tenant}:${id}`;
+  }
+
+  private seedMemoryDemoObservations(tenantId: string) {
+    if (tenantId !== fixtures.TENANT_ID) return;
+    const DAY = 86_400_000;
+    const now = Date.now();
+    const seeds: Array<[string, string, ObservationRow['scene'], ObservationRow['dimensions'], string, ObservationRow['next_step'], string, number]> = [
+      ['ob1', 's3', 'break', ['emotion', 'study'], '课间一个人坐在座位上，作业连续三天晚交。', 'talk_again', '李老师', -2 * DAY],
+      ['ob2', 's5', 'after_class', ['emotion', 'relationship'], '和同桌起了冲突后两天没说话，自述晚上睡不好。', 'refer_psychologist', '李老师', -3 * DAY],
+      ['ob3', 's12', 'break', ['study'], '最近数学作业正确率明显提高，主动来问了两次题。', 'keep_watching', '李老师', -4 * DAY],
+    ];
+    for (const [id, studentId, scene, dimensions, noteText, nextStep, teacherName, offsetMs] of seeds) {
+      const key = this.k(tenantId, id);
+      if (this.observations.has(key)) continue;
+      const enc = this.crypto.encrypt('safety_alerts', noteText, {
+        tenantId,
+        table: 'app_runtime.safety_observations',
+        recordId: id,
+        subjectId: studentId,
+        field: 'note',
+      });
+      this.observations.set(key, {
+        id,
+        tenant_id: tenantId,
+        student_id: studentId,
+        scene,
+        dimensions: [...dimensions],
+        note_ciphertext: enc.ciphertext,
+        note_iv: enc.iv,
+        note_tag: enc.tag,
+        key_version: enc.keyVersion,
+        next_step: nextStep,
+        teacher_name: teacherName,
+        created_at: new Date(now + offsetMs).toISOString(),
+      });
+    }
   }
 
   private seedMemoryRules(tenantId: string) {
@@ -179,6 +216,42 @@ export class SafetyAlertsRepository {
              VALUES ($1, $2, NULL, $3, $4, $5, $5, $6::date, $7)
              ON CONFLICT (tenant_id, id) DO NOTHING`,
             [ctx.tenantId, sv.id, sv.school_name, sv.kind, sv.detail, sv.since, sv.status],
+          );
+        }
+        const DAY = 86_400_000;
+        const now = Date.now();
+        const obSeeds: Array<[string, string, string, string[], string, string, string, number]> = [
+          ['ob1', 's3', 'break', ['emotion', 'study'], '课间一个人坐在座位上，作业连续三天晚交。', 'talk_again', '李老师', -2 * DAY],
+          ['ob2', 's5', 'after_class', ['emotion', 'relationship'], '和同桌起了冲突后两天没说话，自述晚上睡不好。', 'refer_psychologist', '李老师', -3 * DAY],
+          ['ob3', 's12', 'break', ['study'], '最近数学作业正确率明显提高，主动来问了两次题。', 'keep_watching', '李老师', -4 * DAY],
+        ];
+        for (const [obId, sid, scene, dims, noteText, nextStep, tName, offsetMs] of obSeeds) {
+          const obEnc = this.crypto.encrypt('safety_alerts', noteText, {
+            tenantId: ctx.tenantId,
+            table: 'app_runtime.safety_observations',
+            recordId: obId,
+            subjectId: sid,
+            field: 'note',
+          });
+          await c.query(
+            `INSERT INTO app_runtime.safety_observations
+               (tenant_id, id, student_id, scene, dimensions, note_ciphertext, note_iv, note_tag, key_version, next_step, teacher_name, created_at)
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12::timestamptz)
+             ON CONFLICT (tenant_id, id) DO NOTHING`,
+            [
+              ctx.tenantId,
+              obId,
+              sid,
+              scene,
+              JSON.stringify(dims),
+              obEnc.ciphertext,
+              obEnc.iv,
+              obEnc.tag,
+              obEnc.keyVersion,
+              nextStep,
+              tName,
+              new Date(now + offsetMs).toISOString(),
+            ],
           );
         }
       }
@@ -719,6 +792,7 @@ export class SafetyAlertsRepository {
   }
 
   async listObservations(ctx: TenantCtx, studentId?: string): Promise<ObservationRow[]> {
+    await this.ensureRules(ctx);
     if (!this.pool) {
       return [...this.observations.values()]
         .filter((x) => x.tenant_id === ctx.tenantId && (!studentId || x.student_id === studentId))

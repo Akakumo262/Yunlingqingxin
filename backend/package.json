@@ -21,6 +21,7 @@
     "test:growth-circles": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/growth-circles/growth-circles.service.spec.js",
     "test:ai-circles": "npm.cmd run test:ai-companion && npm.cmd run test:growth-circles",
     "test:plans-activities": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/plans-activities/plans-activities.service.spec.js",
+    "test:collab-followup": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/modules/collab-followup/collab-followup.service.spec.js",
     "test:redteam": "npm.cmd run build && node -r ./scripts/load-env.cjs --test dist/common/redteam-regression.spec.js"
   },
   "dependencies": {
