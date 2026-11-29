@@ -264,6 +264,21 @@ export class DirectoryRepository {
     });
   }
 
+  async findUsersByStudentId(ctx: TenantCtx, studentId?: string | null): Promise<DirectoryUserRow[]> {
+    if (!studentId) return [];
+    await this.ensureSeeded(ctx);
+    if (!this.pool) {
+      return (this.usersMem.get(ctx.tenantId) ?? []).filter((u) => u.student_id === studentId);
+    }
+    return withTenantConnection(this.pool, ctx, async (client) => {
+      const r = await client.query(
+        `SELECT * FROM app_runtime.directory_users WHERE tenant_id = $1 AND student_id = $2 ORDER BY id ASC`,
+        [ctx.tenantId, studentId],
+      );
+      return r.rows.map((row) => this.normalizeUserRow(row));
+    });
+  }
+
   async listUsersByRole(ctx: TenantCtx, role: Role, filter: { schoolId?: string | null; classId?: string | null } = {}): Promise<DirectoryUserRow[]> {
     await this.ensureSeeded(ctx);
     const all = !this.pool
@@ -321,6 +336,44 @@ export class DirectoryRepository {
         [ctx.tenantId, classId],
       );
       return r.rows[0] ?? null;
+    });
+  }
+
+  async resolveClassSchoolId(ctx: TenantCtx, classId: string): Promise<string | null> {
+    if (!classId) return null;
+    await this.ensureSeeded(ctx);
+    if (!this.pool) {
+      const orgs = this.orgsMem.get(ctx.tenantId) ?? [];
+      const start = orgs.find((o) => o.id === classId && o.type === 'class');
+      if (!start) return null;
+      const visited = new Set<string>([start.id]);
+      let curParentId = start.parent_id;
+      while (curParentId && visited.size < 8) {
+        if (visited.has(curParentId)) break;
+        visited.add(curParentId);
+        const parent = orgs.find((o) => o.id === curParentId);
+        if (!parent) break;
+        if (parent.type === 'school') return parent.id;
+        curParentId = parent.parent_id;
+      }
+      return null;
+    }
+    return withTenantConnection(this.pool, ctx, async (client) => {
+      const r = await client.query<{ id: string }>(
+        `WITH RECURSIVE chain AS (
+           SELECT id, type, parent_id, 0 AS depth
+             FROM app_runtime.directory_orgs
+            WHERE tenant_id = $1 AND id = $2 AND type = 'class'
+           UNION ALL
+           SELECT p.id, p.type, p.parent_id, c.depth + 1
+             FROM app_runtime.directory_orgs p
+             JOIN chain c ON p.id = c.parent_id AND p.tenant_id = $1
+            WHERE c.type <> 'school' AND c.depth < 8
+         )
+         SELECT id FROM chain WHERE type = 'school' LIMIT 1`,
+        [ctx.tenantId, classId],
+      );
+      return r.rows[0]?.id ?? null;
     });
   }
 

@@ -590,7 +590,18 @@ export class RuntimeService implements OnModuleDestroy {
         this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
       }
       if (name === 'consentRevoke' && params.purpose === 'ai' && dbUser) {
-        await this.aiCompanionService.purgeUserSessions(ctx, dbUser.id);
+        const purgeUserIds = new Set<string>([dbUser.id]);
+        const targetStudentIds = await this.identityDailyService.resolveSubjectStudentIds(ctx, dbUser);
+        for (const sid of targetStudentIds) {
+          purgeUserIds.add(sid);
+          const linkedUsers = await this.directory.findUsersByStudentId(ctx, sid);
+          for (const linked of linkedUsers) {
+            purgeUserIds.add(linked.id);
+          }
+        }
+        for (const uid of purgeUserIds) {
+          await this.aiCompanionService.purgeUserSessions(ctx, uid);
+        }
       }
       if (name === 'homeGet' && account) {
         const legacy = this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
