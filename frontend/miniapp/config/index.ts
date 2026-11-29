@@ -7,7 +7,9 @@ if (rawTransport !== 'http' && rawTransport !== 'cloudrun') {
 }
 const apiBase = (process.env.TARO_APP_API_BASE || process.env.TARO_APP_API_ORIGIN || 'http://localhost:3000').trim();
 
-// 端口与 contracts/src/routes.ts 的 PORTS 保持一致
+const h5Port = Number(process.env.H5_PORT || 10086);
+
+// 端口与 contracts/src/routes.ts 的 PORTS 保持一致（支持通过 H5_PORT / TARO_APP_API_BASE 切换到空闲隔离端口）
 export default defineConfig(async () => ({
   projectName: 'yunling-miniapp',
   date: '2026-11-11',
@@ -43,7 +45,7 @@ export default defineConfig(async () => ({
     publicPath: '/',
     staticDirectory: 'static',
     router: { mode: 'hash' },
-    devServer: { port: 10086, open: false },
+    devServer: { host: '0.0.0.0', port: h5Port, open: false },
     postcss: { autoprefixer: { enable: true, config: {} }, cssModules: { enable: false } },
   },
 }));

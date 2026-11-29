@@ -4,7 +4,13 @@ import { fileURLToPath } from 'node:url';
 
 const src = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 
-// 端口与 contracts/src/routes.ts 的 PORTS 保持一致
+const webPort = Number(process.env.WEB_PORT || 5173);
+const apiProxyTarget = (
+  process.env.VITE_API_PROXY_TARGET ||
+  (process.env.API_PORT ? `http://127.0.0.1:${process.env.API_PORT}` : 'http://localhost:3000')
+).trim();
+
+// 端口与 contracts/src/routes.ts 的 PORTS 保持一致（支持通过 WEB_PORT / API_PORT 切换到空闲隔离端口）
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -20,8 +26,9 @@ export default defineConfig({
     rollupOptions: { output: { manualChunks: { react: ['react', 'react-dom', 'react-router-dom'] } } },
   },
   server: {
-    port: 5173,
+    host: '0.0.0.0',
+    port: webPort,
     strictPort: true,
-    proxy: { '/api': { target: 'http://localhost:3000', changeOrigin: true } },
+    proxy: { '/api': { target: apiProxyTarget, changeOrigin: true } },
   },
 });
