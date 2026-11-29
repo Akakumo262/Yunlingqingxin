@@ -9,8 +9,6 @@ import {
   HeaderNames,
   matchRoute,
   Routes,
-  type ActivityCard,
-  type FiveEdu,
   type Notice,
   type PurposeCode,
   type Role,
@@ -43,6 +41,8 @@ import { AiCompanionRepository } from '../modules/ai-companion/ai-companion.repo
 import { AiCompanionService, PublishedKnowledgeRetriever } from '../modules/ai-companion/ai-companion.service';
 import { GrowthCirclesRepository } from '../modules/growth-circles/growth-circles.repository';
 import { GrowthCirclesService } from '../modules/growth-circles/growth-circles.service';
+import { PlansActivitiesRepository } from '../modules/plans-activities/plans-activities.repository';
+import { PlansActivitiesService } from '../modules/plans-activities/plans-activities.service';
 
 type JsonRecord = Record<string, unknown>;
 export type RuntimeRequest = {
@@ -140,6 +140,22 @@ const GROWTH_CIRCLES_ROUTES = new Set<RouteName>([
   'postModerate',
   'postLike',
 ]);
+const PLANS_ACTIVITIES_ROUTES = new Set<RouteName>([
+  'planList',
+  'planJoin',
+  'planQuit',
+  'planStepDone',
+  'microActionDone',
+  'activityList',
+  'activityGet',
+  'activitySignup',
+  'activityCancel',
+  'activityCheckIn',
+  'activityReflect',
+  'activityCreate',
+  'activityRoster',
+  'activityWitness',
+]);
 const SENSITIVE_READS = new Set<RouteName>([
   'alertList',
   'classBoard',
@@ -177,6 +193,7 @@ export class RuntimeService implements OnModuleDestroy {
   public readonly contentCareerService: ContentCareerService;
   public readonly aiCompanionService: AiCompanionService;
   public readonly growthCirclesService: GrowthCirclesService;
+  public readonly plansActivitiesService: PlansActivitiesService;
 
   private readonly seenMockNoticeIds = new Set<string>();
   private readonly breakGlassGrants = new Map<
@@ -212,17 +229,20 @@ export class RuntimeService implements OnModuleDestroy {
     const safetyRepo = new SafetyAlertsRepository(this.pool, this.crypto);
     const casesRepo = new CasesReferralsRepository(this.pool, this.crypto);
     const contentCareerRepo = new ContentCareerRepository(this.pool);
+    const plansActivitiesRepo = new PlansActivitiesRepository(this.pool, this.crypto);
+
+    this.plansActivitiesService = new PlansActivitiesService(plansActivitiesRepo, this.audit, {
+      directory: this.directory,
+      notifications: this.notifications,
+      passportStamp: this.passportStamp,
+      markContentCompleted: (ctx, uid, cid) => this.contentCareerService.markCompletedInternal(ctx, uid, cid),
+      guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
+    });
 
     this.contentCareerService = new ContentCareerService(contentCareerRepo, this.audit, {
       directory: this.directory,
       passportStamp: this.passportStamp,
-      searchActivities: (actor, q) => {
-        if (actor.tenant_id !== fixtures.TENANT_ID) return [];
-        const r = this.mock.call('searchAll', { token: `mock.${actor.account}`, query: { q } });
-        return Array.isArray((r.body as JsonRecord)?.activities)
-          ? ((r.body as JsonRecord).activities as ActivityCard[])
-          : [];
-      },
+      searchActivities: (actor, q) => this.plansActivitiesService.searchActivitiesForActor(actor, q),
     });
 
     this.safetyAlertsService = new SafetyAlertsService(
@@ -253,6 +273,7 @@ export class RuntimeService implements OnModuleDestroy {
       hasActiveL3Alert: (ctx, sid) => safetyRepo.hasActiveL3Alert(ctx, sid),
       recommendContentsForHome: (ctx, user) => this.contentCareerService.recommendForHome(ctx, user),
       listParentCourses: (ctx, user) => this.contentCareerService.listParentCourses(ctx, user),
+      getPlansActivitiesForHome: (ctx, user) => this.plansActivitiesService.getHomeSnapshot(ctx, user),
     });
 
     this.assessmentService = new AssessmentService(
@@ -287,6 +308,7 @@ export class RuntimeService implements OnModuleDestroy {
       listPublishedContents: (ctx, forStudent) =>
         this.contentCareerService.listPublishedContentsForKnowledge(ctx, forStudent),
       listCareerCards: (ctx) => this.contentCareerService.listCareerCardsForKnowledge(ctx),
+      listPublishedActivities: (ctx) => this.plansActivitiesService.listActivitiesForKnowledge(ctx),
     });
     this.aiCompanionService = new AiCompanionService(aiRepo, knowledgeRetriever, this.audit, {
       directory: this.directory,
@@ -620,9 +642,6 @@ export class RuntimeService implements OnModuleDestroy {
           }
           response.body = {
             ...own,
-            micro_action: lb.micro_action ?? own.micro_action,
-            plan: lb.plan ?? null,
-            activities: lb.activities ?? [],
             from_teacher: dbUser ? hydratedFromTeacher : rawPushes,
           };
         }
@@ -694,7 +713,22 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 8. 其余待迁移模块（阶段八–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案/内容数据
+    // 7.9 阶段八：计划微行动 + 五育活动与见证盖章独立仓储（14 路由，停止向 app_runtime.events 冗余双写）
+    if (PLANS_ACTIVITIES_ROUTES.has(name)) {
+      const response = await this.plansActivitiesService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
+        account,
+        tenantId,
+      );
+      return {
+        status: response.status,
+        body: response.body,
+        contentType: response.status >= 400 ? 'application/problem+json' : undefined,
+      };
+    }
+
+    // 8. 其余待迁移模块（阶段九–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案/内容数据
     if (name === 'classPush' && dbUser) {
       const targetContentId = String((req.body as JsonRecord)?.content_id ?? '').trim();
       if (targetContentId && !(await this.contentCareerService.existsPublishedContent(ctx, targetContentId))) {
@@ -757,62 +791,7 @@ export class RuntimeService implements OnModuleDestroy {
       );
     }
 
-    // 跨模块权威底座联动（小行动/活动 -> PassportStamp；通知同步）
-    if (name === 'microActionDone' && dbUser?.student_id) {
-      const dayIdx = Math.floor(Date.now() / 86_400_000) % fixtures.MICRO_ACTIONS.length;
-      const actionSeed = fixtures.MICRO_ACTIONS[dayIdx];
-      const today = new Date().toISOString().slice(0, 10);
-      await this.passportStamp.stamp(ctx, dbUser.student_id, {
-        edu: actionSeed.edu,
-        title: actionSeed.title,
-        source: 'action',
-        sourceRefId: `action:${params.id}:${today}`,
-        date: today,
-      });
-    }
-    if (name === 'planStepDone' && dbUser?.student_id) {
-      const planBody = response.body as JsonRecord;
-      const stepDay = Number(params.day);
-      const steps = Array.isArray(planBody?.steps) ? (planBody.steps as JsonRecord[]) : [];
-      const matchedStep = steps.find((s) => Number(s.day) === stepDay);
-      if (matchedStep?.content_id) {
-        await this.contentCareerService.markCompletedInternal(ctx, dbUser.id, String(matchedStep.content_id));
-      }
-      const doneDays = Array.isArray(planBody?.done_days) ? planBody.done_days : [];
-      if (doneDays.length > 0 && doneDays.length === Number(planBody?.days)) {
-        const edu: FiveEdu = planBody.channel === 'five_edu' ? 'physical' : 'intellectual';
-        await this.passportStamp.stamp(ctx, dbUser.student_id, {
-          edu,
-          title: `完成了“${String(planBody.title)}”`,
-          source: 'action',
-          sourceRefId: `plan:${params.id}`,
-        });
-      }
-    }
-    if (name === 'activityReflect' && dbUser?.student_id) {
-      const act = response.body as JsonRecord;
-      const reflectionText = String((req.body as JsonRecord)?.text ?? '');
-      await this.passportStamp.stamp(ctx, dbUser.student_id, {
-        edu: act.edu as FiveEdu,
-        title: String(act.title),
-        reflection: reflectionText,
-        source: 'activity',
-        sourceRefId: `activity:${params.id}`,
-      });
-    }
-    if (name === 'activityWitness' && dbUser) {
-      const targetStudentId = String((req.body as JsonRecord)?.student_id ?? '');
-      const actSeed = fixtures.ACTIVITIES.find((a) => a.id === params.id);
-      if (targetStudentId && actSeed) {
-        await this.passportStamp.witnessActivity(ctx, targetStudentId, {
-          activityId: params.id,
-          edu: actSeed.edu,
-          title: actSeed.title,
-          witnessName: dbUser.name,
-        });
-      }
-    }
-
+    // 跨模块通知同步（尚未迁移至独立仓储的过渡模块）
     if (route.method !== 'GET') {
       await this.syncMockNotices(tenantId);
     }
@@ -897,6 +876,7 @@ export class RuntimeService implements OnModuleDestroy {
         CONTENT_CAREER_ROUTES.has(row.route_name) ||
         AI_COMPANION_ROUTES.has(row.route_name) ||
         GROWTH_CIRCLES_ROUTES.has(row.route_name) ||
+        PLANS_ACTIVITIES_ROUTES.has(row.route_name) ||
         row.route_name === 'checkInCreate'
       ) {
         continue;

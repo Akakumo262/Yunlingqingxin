@@ -252,7 +252,8 @@ export class PassportStampService {
     if (!this.pool) {
       const key = this.sk(ctx.tenantId, studentId);
       const list = this.recordsMem.get(key) ?? [];
-      if (!list.some((x) => x.source === input.source && x.source_ref_id === sourceRefId)) {
+      const existing = list.find((x) => x.source === input.source && x.source_ref_id === sourceRefId);
+      if (!existing) {
         list.unshift({
           id: recordId,
           tenant_id: ctx.tenantId,
@@ -269,6 +270,18 @@ export class PassportStampService {
           key_version: enc?.keyVersion ?? 1,
         });
         this.recordsMem.set(key, list);
+      } else if (input.reflection !== undefined) {
+        const updatedEnc = this.crypto.encrypt('passport', input.reflection, {
+          tenantId: ctx.tenantId,
+          table: 'app_runtime.passport_records',
+          recordId: existing.id,
+          subjectId: studentId,
+          field: 'reflection',
+        });
+        existing.reflection_ciphertext = updatedEnc.ciphertext;
+        existing.reflection_iv = updatedEnc.iv;
+        existing.reflection_tag = updatedEnc.tag;
+        existing.key_version = updatedEnc.keyVersion;
       }
       return this.getPassport(ctx, studentId);
     }
@@ -280,28 +293,54 @@ export class PassportStampService {
          ON CONFLICT (tenant_id, student_id) DO NOTHING`,
         [ctx.tenantId, studentId],
       );
-      await client.query(
-        `INSERT INTO app_runtime.passport_records
-           (tenant_id, id, student_id, edu, title, witness, source, source_ref_id,
-            reflection_ciphertext, reflection_iv, reflection_tag, key_version, recorded_on)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::date)
-         ON CONFLICT (tenant_id, student_id, source, source_ref_id) DO NOTHING`,
-        [
-          ctx.tenantId,
-          recordId,
-          studentId,
-          input.edu,
-          input.title,
-          input.witness ?? null,
-          input.source,
-          sourceRefId,
-          enc?.ciphertext ?? null,
-          enc?.iv ?? null,
-          enc?.tag ?? null,
-          enc?.keyVersion ?? 1,
-          date,
-        ],
+      const existingRes = await client.query<{ id: string }>(
+        `SELECT id FROM app_runtime.passport_records
+          WHERE tenant_id = $1 AND student_id = $2 AND source = $3 AND source_ref_id = $4
+          LIMIT 1`,
+        [ctx.tenantId, studentId, input.source, sourceRefId],
       );
+      const existingId = existingRes.rows[0]?.id;
+      if (!existingId) {
+        await client.query(
+          `INSERT INTO app_runtime.passport_records
+             (tenant_id, id, student_id, edu, title, witness, source, source_ref_id,
+              reflection_ciphertext, reflection_iv, reflection_tag, key_version, recorded_on)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::date)
+           ON CONFLICT (tenant_id, student_id, source, source_ref_id) DO NOTHING`,
+          [
+            ctx.tenantId,
+            recordId,
+            studentId,
+            input.edu,
+            input.title,
+            input.witness ?? null,
+            input.source,
+            sourceRefId,
+            enc?.ciphertext ?? null,
+            enc?.iv ?? null,
+            enc?.tag ?? null,
+            enc?.keyVersion ?? 1,
+            date,
+          ],
+        );
+      } else if (input.reflection !== undefined) {
+        const updatedEnc = this.crypto.encrypt('passport', input.reflection, {
+          tenantId: ctx.tenantId,
+          table: 'app_runtime.passport_records',
+          recordId: existingId,
+          subjectId: studentId,
+          field: 'reflection',
+        });
+        await client.query(
+          `UPDATE app_runtime.passport_records
+              SET reflection_ciphertext = $3,
+                  reflection_iv = $4,
+                  reflection_tag = $5,
+                  key_version = $6
+            WHERE tenant_id = $1 AND id = $2`,
+          [ctx.tenantId, existingId, updatedEnc.ciphertext, updatedEnc.iv, updatedEnc.tag, updatedEnc.keyVersion],
+        );
+      }
     });
     return this.getPassport(ctx, studentId);
   }
@@ -309,7 +348,7 @@ export class PassportStampService {
   async witnessActivity(
     ctx: TenantCtx,
     studentId: string,
-    input: { activityId: string; edu: FiveEdu; title: string; witnessName: string },
+    input: { activityId: string; edu: FiveEdu; title: string; witnessName: string; reflection?: string },
   ): Promise<void> {
     await this.ensureSeeded(ctx, studentId);
     const sourceRefId = `activity:${input.activityId}`;
@@ -324,6 +363,7 @@ export class PassportStampService {
       await this.stamp(ctx, studentId, {
         edu: input.edu,
         title: input.title,
+        reflection: input.reflection,
         witness: input.witnessName,
         source: 'activity',
         sourceRefId,
@@ -341,6 +381,15 @@ export class PassportStampService {
       );
       if (!updated.rowCount) {
         const recordId = `pr-${randomUUID()}`;
+        const enc = input.reflection
+          ? this.crypto.encrypt('passport', input.reflection, {
+              tenantId: ctx.tenantId,
+              table: 'app_runtime.passport_records',
+              recordId,
+              subjectId: studentId,
+              field: 'reflection',
+            })
+          : null;
         await client.query(
           `INSERT INTO app_runtime.growth_passports (tenant_id, student_id, strengths, messages)
            VALUES ($1, $2, '[]'::jsonb, '[]'::jsonb)
@@ -349,11 +398,24 @@ export class PassportStampService {
         );
         await client.query(
           `INSERT INTO app_runtime.passport_records
-             (tenant_id, id, student_id, edu, title, witness, source, source_ref_id, recorded_on)
-           VALUES ($1, $2, $3, $4, $5, $6, 'activity', $7, CURRENT_DATE)
+             (tenant_id, id, student_id, edu, title, witness, source, source_ref_id,
+              reflection_ciphertext, reflection_iv, reflection_tag, key_version, recorded_on)
+           VALUES ($1, $2, $3, $4, $5, $6, 'activity', $7, $8, $9, $10, $11, CURRENT_DATE)
            ON CONFLICT (tenant_id, student_id, source, source_ref_id)
            DO UPDATE SET witness = EXCLUDED.witness`,
-          [ctx.tenantId, recordId, studentId, input.edu, input.title, input.witnessName, sourceRefId],
+          [
+            ctx.tenantId,
+            recordId,
+            studentId,
+            input.edu,
+            input.title,
+            input.witnessName,
+            sourceRefId,
+            enc?.ciphertext ?? null,
+            enc?.iv ?? null,
+            enc?.tag ?? null,
+            enc?.keyVersion ?? 1,
+          ],
         );
       }
     });

@@ -76,6 +76,13 @@ const pool = new Pool({ connectionString: url });
       app_runtime.circle_post_likes,
       app_runtime.circle_post_reports,
       app_runtime.circle_moderation_logs,
+      app_runtime.growth_plans,
+      app_runtime.plan_enrollments,
+      app_runtime.plan_step_completions,
+      app_runtime.micro_action_completions,
+      app_runtime.activities,
+      app_runtime.activity_signups,
+      app_runtime.activity_witness_logs,
       app_runtime.notifications,
       app_runtime.guardian_task_progress,
       app_runtime.tenant_registry,
@@ -647,8 +654,162 @@ const pool = new Pool({ connectionString: url });
       [tid, pm2At],
     );
 
+    // 13. Seed Growth Plans, Initial Enrollment (s1 -> pl1 days 1..3), Activities & Encrypted Activity Signups (preserve cnt.* untouched)
+    for (let idx = 0; idx < fixtures.PLANS.length; idx += 1) {
+      const pl = fixtures.PLANS[idx];
+      const stepsJson = pl.steps.map(([title, action, content_id], sIdx) => ({
+        day: sIdx + 1,
+        title,
+        action,
+        ...(content_id ? { content_id } : {}),
+      }));
+      await client.query(
+        `INSERT INTO app_runtime.growth_plans
+           (tenant_id, id, title, intro, channel, minutes_per_day, base_joined_count, steps, sort_order)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           title = EXCLUDED.title, intro = EXCLUDED.intro, channel = EXCLUDED.channel,
+           minutes_per_day = EXCLUDED.minutes_per_day, base_joined_count = EXCLUDED.base_joined_count,
+           steps = EXCLUDED.steps, sort_order = EXCLUDED.sort_order`,
+        [tid, pl.id, pl.title, pl.intro, pl.channel, pl.minutes_per_day, pl.joined_count, JSON.stringify(stepsJson), idx + 1],
+      );
+    }
+
+    await client.query(
+      `INSERT INTO app_runtime.plan_enrollments (tenant_id, user_id, plan_id, student_id, joined_at, updated_at)
+       VALUES ($1, 's1', 'pl1', 's1', now() - interval '3 days', now() - interval '1 day')
+       ON CONFLICT (tenant_id, user_id, plan_id) DO NOTHING`,
+      [tid],
+    );
+    for (const stepDay of [1, 2, 3]) {
+      await client.query(
+        `INSERT INTO app_runtime.plan_step_completions (tenant_id, user_id, plan_id, step_day, completed_on, created_at)
+         VALUES ($1, 's1', 'pl1', $2, CURRENT_DATE - $3::int, now() - ($3::text || ' days')::interval)
+         ON CONFLICT (tenant_id, user_id, plan_id, step_day) DO NOTHING`,
+        [tid, stepDay, 4 - stepDay],
+      );
+    }
+
+    const activitySeedSignups = new Map();
+    const addSeedSignup = (aid, sid, status, witnessed, reflection) => {
+      if (!activitySeedSignups.has(aid)) activitySeedSignups.set(aid, []);
+      activitySeedSignups.get(aid).push({ sid, status, witnessed, reflection });
+    };
+    addSeedSignup('a04', 's1', 'signed', false, null);
+    addSeedSignup('a13', 's1', 'checked_in', false, null);
+    addSeedSignup('a15', 's1', 'reflected', true, '把书按颜色排完才发现应该按类别排，又重排了一遍。');
+    for (const s of ['s2', 's4', 's6', 's9', 's12', 's17', 's20']) {
+      addSeedSignup('a01', s, 'signed', false, null);
+    }
+    for (const s of ['s2', 's7', 's8', 's13', 's16', 's23']) {
+      addSeedSignup('a02', s, 'signed', false, null);
+    }
+    const a15Peers = [
+      ['s4', 'reflected', true, '原来班里有这么多我没看过的书。'],
+      ['s8', 'reflected', false, '修了三本掉页的书，胶水粘了一手。'],
+      ['s11', 'reflected', false, '登记的时候发现少了两本，后来在讲台下面找到了。'],
+      ['s19', 'checked_in', false, null],
+    ];
+    for (const [s, st, wit, refl] of a15Peers) {
+      addSeedSignup('a15', s, st, wit, refl);
+    }
+
+    for (const a of fixtures.ACTIVITIES) {
+      const startBase = now + a.day * DAY;
+      const startAt = new Date(new Date(startBase).setHours(a.hour, 0, 0, 0));
+      const endAt = new Date(startAt.getTime() + a.hours * HOUR);
+      const ownerRoles =
+        a.organizer_type === 'school'
+          ? ['head_teacher', 'psychologist']
+          : a.organizer_type === 'committee'
+            ? ['committee']
+            : ['committee', 'community'];
+      const schoolId = a.organizer_type === 'school' ? 'o-s1' : null;
+      const classId = a.id === 'a15' || a.id === 'a16' ? fixtures.CLASS_ID : null;
+      const seededRows = activitySeedSignups.get(a.id) ?? [];
+
+      await client.query(
+        `INSERT INTO app_runtime.activities
+           (tenant_id, id, school_id, class_id, creator_id, edu, title, organizer, organizer_type, owner_roles,
+            place, start_at, end_at, capacity, base_signed, signup_count, audience, intro, schedule, bring,
+            safety, check_in_code, cancelled, version)
+         VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9::text[],
+                 $10, $11::timestamptz, $12::timestamptz, $13, $14, $15, $16, $17, $18::text[], $19::text[],
+                 $20, $21, false, 1)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           school_id = EXCLUDED.school_id, class_id = EXCLUDED.class_id, edu = EXCLUDED.edu,
+           title = EXCLUDED.title, organizer = EXCLUDED.organizer, organizer_type = EXCLUDED.organizer_type,
+           owner_roles = EXCLUDED.owner_roles, place = EXCLUDED.place, start_at = EXCLUDED.start_at,
+           end_at = EXCLUDED.end_at, capacity = EXCLUDED.capacity, base_signed = EXCLUDED.base_signed,
+           signup_count = EXCLUDED.signup_count, audience = EXCLUDED.audience, intro = EXCLUDED.intro,
+           schedule = EXCLUDED.schedule, bring = EXCLUDED.bring, safety = EXCLUDED.safety,
+           check_in_code = EXCLUDED.check_in_code, cancelled = false, version = 1`,
+        [
+          tid,
+          a.id,
+          schoolId,
+          classId,
+          a.edu,
+          a.title,
+          a.organizer,
+          a.organizer_type,
+          ownerRoles,
+          a.place,
+          startAt.toISOString(),
+          endAt.toISOString(),
+          a.capacity,
+          a.signed,
+          seededRows.length,
+          a.audience,
+          a.intro,
+          a.schedule ?? [],
+          a.bring ?? [],
+          a.safety,
+          a.code,
+        ],
+      );
+
+      for (const item of seededRows) {
+        const sigId = `asig-seed-${a.id}-${item.sid}`;
+        const enc = item.reflection
+          ? encryptEnvelope('plans_activities', item.reflection, {
+              tenantId: tid,
+              table: 'app_runtime.activity_signups',
+              recordId: sigId,
+              subjectId: item.sid,
+              field: 'reflection',
+            })
+          : null;
+        await client.query(
+          `INSERT INTO app_runtime.activity_signups
+             (tenant_id, id, activity_id, student_id, status, witnessed, witnessed_by, witnessed_at,
+              reflection_ciphertext, reflection_iv, reflection_tag, key_version)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1)
+           ON CONFLICT (tenant_id, activity_id, student_id) DO UPDATE SET
+             status = EXCLUDED.status, witnessed = EXCLUDED.witnessed,
+             witnessed_by = EXCLUDED.witnessed_by, witnessed_at = EXCLUDED.witnessed_at,
+             reflection_ciphertext = EXCLUDED.reflection_ciphertext,
+             reflection_iv = EXCLUDED.reflection_iv, reflection_tag = EXCLUDED.reflection_tag,
+             key_version = EXCLUDED.key_version`,
+          [
+            tid,
+            sigId,
+            a.id,
+            item.sid,
+            item.status,
+            item.witnessed,
+            item.witnessed ? 't1' : null,
+            item.witnessed ? new Date(now - 4 * DAY).toISOString() : null,
+            enc?.ciphertext ?? null,
+            enc?.iv ?? null,
+            enc?.tag ?? null,
+          ],
+        );
+      }
+    }
+
     await client.query('COMMIT');
-    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办、个案转介、内容生涯与成长圈）');
+    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办、个案转介、内容生涯、成长圈与计划五育活动）');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;

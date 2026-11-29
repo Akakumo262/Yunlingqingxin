@@ -5,11 +5,13 @@ import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { fixtures } from '@yunling/contracts/dist/mock';
 import {
   AiChatReq,
+  FIVE_EDU_NAME,
   Purpose,
   Role,
   Routes,
   type AiChatRes,
   type CareerCard,
+  type FiveEdu,
   type RouteName,
 } from '@yunling/contracts';
 import type { AuditService } from '../../common/audit';
@@ -31,13 +33,22 @@ export interface PublishedContentDoc {
   takeaways: string[];
 }
 
+export interface PublishedActivityDoc {
+  id: string;
+  title: string;
+  edu: FiveEdu;
+  organizer: string;
+  intro: string;
+}
+
 /**
  * ARCH-04 物理隔离只读知识源接口：
- * 仅允许暴露已发布的内容与生涯卡查询，从类型与依赖注入层彻底断绝读取打卡/测评/个案/安全预警表的任何可能。
+ * 仅允许暴露已发布的内容、生涯卡与公开活动目录查询，从类型与依赖注入层彻底断绝读取打卡/测评/个案/安全预警/报名反思表的任何可能。
  */
 export interface ReadOnlyPublishedCatalog {
   listPublishedContents(ctx: TenantCtx, forStudent: boolean): Promise<PublishedContentDoc[]>;
   listCareerCards(ctx: TenantCtx): Promise<CareerCard[]>;
+  listPublishedActivities?: (ctx: TenantCtx) => Promise<PublishedActivityDoc[]>;
 }
 
 export interface GuardInspection {
@@ -162,17 +173,17 @@ export class PublishedKnowledgeRetriever {
   constructor(private readonly catalog: ReadOnlyPublishedCatalog) {}
 
   async retrieve(ctx: TenantCtx, normalizedQuery: string, forStudent: boolean): Promise<RetrievalResult> {
-    const [contents, careers] = await Promise.all([
+    const [contents, careers, activities] = await Promise.all([
       this.catalog.listPublishedContents(ctx, forStudent),
       this.catalog.listCareerCards(ctx),
+      this.catalog.listPublishedActivities
+        ? this.catalog.listPublishedActivities(ctx)
+        : Promise.resolve([] as PublishedActivityDoc[]),
     ]);
 
     const contentMap = new Map(contents.map((c) => [c.id, c]));
     const careerMap = new Map(careers.map((c) => [c.id, c]));
-    const activityMap =
-      ctx.tenantId === fixtures.TENANT_ID
-        ? new Map(fixtures.ACTIVITIES.map((a) => [a.id, a.title]))
-        : new Map<string, string>();
+    const activityMap = new Map(activities.map((a) => [a.id, a.title]));
 
     if (contents.length === 0 && careers.length === 0 && activityMap.size === 0) {
       return {
@@ -252,13 +263,22 @@ export class PublishedKnowledgeRetriever {
       [c.tagline],
       c.sections.map((s) => s.text).join(''),
     ]).slice(0, 2);
+    const activityHits = rankDocs(normalizedQuery, activities, (a) => [
+      a.title,
+      [FIVE_EDU_NAME[a.edu], a.organizer],
+      a.intro,
+    ]).slice(0, 3);
 
     if (contentHits[0]) {
       const top = contentHits[0];
       const points = top.takeaways?.length
         ? top.takeaways.map((t, idx) => `${idx + 1}. ${t}`).join('\n')
         : top.summary;
-      const sourceIds = [...contentHits.map((h) => h.id), ...careerHits.map((c) => c.id)].slice(0, 4);
+      const sourceIds = [
+        ...contentHits.map((h) => h.id),
+        ...careerHits.map((c) => c.id),
+        ...activityHits.map((a) => a.id),
+      ].slice(0, 4);
       const resolved = resolveSources(sourceIds);
       return {
         grounded: resolved.length > 0,
@@ -277,6 +297,17 @@ export class PublishedKnowledgeRetriever {
         sources: careerHits.map((c) => ({ content_id: c.id, title: c.title })),
         suggestions: ['还有哪些类似的职业', '我不知道以后想干什么'],
         contextSnippets: careerHits.map((c) => `「${c.title}」：${c.tagline}`),
+      };
+    }
+
+    if (activityHits[0]) {
+      const topAct = activityHits[0];
+      return {
+        grounded: true,
+        localAnswer: `平台上有一场活动《${topAct.title}》（${topAct.organizer}）：\n${topAct.intro}\n可以在“发现—活动”里查看时间和报名情况。`,
+        sources: activityHits.map((a) => ({ content_id: a.id, title: a.title })),
+        suggestions: ['最近有什么活动', '怎么写进成长护照'],
+        contextSnippets: activityHits.map((a) => `《${a.title}》（${a.id}）：${a.intro}`),
       };
     }
 
