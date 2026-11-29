@@ -11,7 +11,7 @@ async function bootstrap() {
   app.setGlobalPrefix(API_PREFIX);
   app.enableCors({
     origin: config.corsOrigins,
-    allowedHeaders: ['content-type', ...Object.values(HeaderNames)],
+    allowedHeaders: ['content-type', 'if-match', 'x-wx-service', ...Object.values(HeaderNames)],
     exposedHeaders: [HeaderNames.requestId],
   });
   app.useGlobalFilters(new ProblemFilter());

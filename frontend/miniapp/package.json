@@ -7,7 +7,10 @@
     "dev:weapp": "taro build --type weapp --watch",
     "dev:h5": "taro build --type h5 --watch",
     "build:weapp": "taro build --type weapp",
-    "build:h5": "taro build --type h5"
+    "build:h5": "taro build --type h5",
+    "typecheck": "tsc --noEmit",
+    "test:transport": "tsc -p tsconfig.test.json && node --test dist/test/test/transport.spec.js",
+    "test": "npm run test:transport"
   },
   "browserslist": ["last 3 versions", "Android >= 9", "ios >= 14"],
   "dependencies": {

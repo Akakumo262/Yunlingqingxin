@@ -38,9 +38,9 @@ export default function Login() {
   };
 
   const enter = async (t: TokenPair) => {
-    setToken(t.access_token);
+    setToken(t.access_token, t.refresh_token);
     const me = await api<Me>(Routes.me);
-    setSession(t.access_token, me);
+    setSession(t.access_token, me, t.refresh_token);
     nav(menusFor(me.roles)[0]?.path ?? '/');
   };
   const run = async (fn: () => Promise<TokenPair>) => {

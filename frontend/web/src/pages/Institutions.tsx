@@ -13,7 +13,7 @@ const STATUS: Record<InstitutionStatus, { text: string; cls: string }> = {
 export default function Institutions() {
   const { data } = useGet<Institution[]>(['institutions', 'all'], Routes.institutionApplications);
   const [tab, setTab] = useState<'applied' | 'approved'>('applied');
-  const review = useAct((v: { id: string; approve: boolean }) => api(Routes.institutionReview, { params: { id: v.id }, body: { approve: v.approve } }), ['institutions'], '已处理');
+  const review = useAct((v: { id: string; version?: number; approve: boolean }) => api(Routes.institutionReview, { params: { id: v.id }, ifMatch: v.version, body: { approve: v.approve } }), ['institutions'], '已处理');
   const list = data?.filter((i) => (tab === 'applied' ? i.status === 'applied' : i.status !== 'applied')) ?? [];
 
   return (
@@ -35,8 +35,8 @@ export default function Institutions() {
             </div>
             {i.status === 'applied' && (
               <div className="row-actions">
-                <Button type="primary" onClick={() => review.mutate({ id: i.id, approve: true })}>资质无误，通过</Button>
-                <Button danger onClick={() => review.mutate({ id: i.id, approve: false })}>不通过</Button>
+                <Button type="primary" onClick={() => review.mutate({ id: i.id, version: (i as { version?: number }).version, approve: true })}>资质无误，通过</Button>
+                <Button danger onClick={() => review.mutate({ id: i.id, version: (i as { version?: number }).version, approve: false })}>不通过</Button>
               </div>
             )}
           </div>

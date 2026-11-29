@@ -1,8 +1,19 @@
 {
   "miniprogramRoot": "dist/weapp/",
   "projectname": "yunling-miniapp",
-  "description": "云岭青心 学生/家长端",
+  "description": "云岭青心 学生/家长端（体验版上传前请在 project.private.config.json 或本文件将 appid 替换为本人小程序 AppID）",
   "appid": "touristappid",
-  "setting": { "urlCheck": false, "es6": false, "enhance": false, "postcss": false, "minified": false },
+  "setting": {
+    "urlCheck": false,
+    "es6": false,
+    "enhance": false,
+    "postcss": false,
+    "minified": true,
+    "minifyWXSS": true,
+    "minifyWXML": true,
+    "ignoreUploadUnusedFiles": true,
+    "uploadWithSourceMap": false,
+    "packNpmManually": false
+  },
   "compileType": "miniprogram"
 }

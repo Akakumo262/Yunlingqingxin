@@ -17,8 +17,8 @@ export default function Referrals() {
   const { data } = useGet<Page<ReferralItem>>(['referrals'], Routes.referralList);
   const [fb, setFb] = useState<ReferralItem | null>(null);
   const [form] = Form.useForm();
-  const accept = useAct((id: string) => api(Routes.referralAccept, { params: { id } }), ['referrals'], '已确认接收，学校会收到通知');
-  const feedback = useAct((body: object) => api(Routes.referralFeedback, { params: { id: fb!.id }, body }), ['referrals'], '反馈已发回学校');
+  const accept = useAct((r: ReferralItem) => api(Routes.referralAccept, { params: { id: r.id }, ifMatch: (r as { version?: number }).version }), ['referrals'], '已确认接收，学校会收到通知');
+  const feedback = useAct((body: object) => api(Routes.referralFeedback, { params: { id: fb!.id }, ifMatch: (fb as { version?: number } | null)?.version, body }), ['referrals'], '反馈已发回学校');
   const items = data?.items ?? [];
 
   return (
@@ -42,7 +42,7 @@ export default function Referrals() {
             </div>
             {isInst && (
               <div className="row-actions">
-                {r.status === 'sent' && <Button type="primary" onClick={() => accept.mutate(r.id)}>确认接收</Button>}
+                {r.status === 'sent' && <Button type="primary" onClick={() => accept.mutate(r)}>确认接收</Button>}
                 {r.status === 'accepted' && <Button type="primary" onClick={() => (form.resetFields(), setFb(r))}>填写反馈</Button>}
               </div>
             )}

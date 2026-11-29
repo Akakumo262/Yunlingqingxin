@@ -465,6 +465,8 @@ function expandIpv6Words(rawIp: string): number[] | null {
  * - 强制 https: 协议、拦截 localhost/.local/.internal 及全网段私网/环回/链路本地/CGNAT/未指定 IPv4/IPv6（含 DNS 全记录核验）与 redirect: 'error'；
  * - 未配置密钥或调用超时/异常/SSRF 拦截时，自动优雅降级至本地已核验知识检索回复（local-rag-v1）。
  */
+export const MAX_LLM_TIMEOUT_MS = 12_000;
+
 export class LLMProviderAdapter {
   private readonly provider: string;
   private readonly modelName: string;
@@ -479,7 +481,11 @@ export class LLMProviderAdapter {
     this.modelName = (options.modelName ?? process.env.AI_MODEL ?? '').trim();
     this.endpoint = (options.endpoint ?? process.env.AI_BASE_URL ?? '').trim();
     this.apiKey = (options.apiKey ?? process.env.AI_API_KEY ?? '').trim();
-    this.timeoutMs = options.timeoutMs ?? 3500;
+    const envTimeout = Number(process.env.AI_TIMEOUT_MS ?? '');
+    const rawTimeout =
+      options.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 3500);
+    // 严控外发大模型超时 <= 12000ms，确保微信云托管 15s 网关与小程序 14s 请求预算内可控返回或优雅降级本地知识库
+    this.timeoutMs = Math.min(MAX_LLM_TIMEOUT_MS, Math.max(100, Math.floor(rawTimeout)));
     this.transport = options.transport;
     this.dnsLookup = options.dnsLookup;
   }

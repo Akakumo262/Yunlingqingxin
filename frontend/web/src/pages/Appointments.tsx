@@ -12,7 +12,7 @@ const day = (d: string) => `${Number(d.slice(5, 7))} 月 ${Number(d.slice(8))} �
 /** 面谈预约：学生自己约的时间。不急的事走这里，急的事走“我想找人说”。 */
 export default function Appointments() {
   const { data } = useGet<Appointment[]>(['appointments'], Routes.appointmentList);
-  const confirm = useAct((id: string) => api(Routes.appointmentConfirm, { params: { id } }), ['appointments'], '已确认，学生会收到通知');
+  const confirm = useAct((a: Appointment) => api(Routes.appointmentConfirm, { params: { id: a.id }, ifMatch: (a as { version?: number }).version }), ['appointments'], '已确认，学生会收到通知');
   const [student, setStudent] = useState<string | null>(null);
   const all = data ?? [];
   const live = all.filter((a) => a.status === 'pending' || a.status === 'confirmed').sort((a, b) => (a.slot.date + a.slot.time).localeCompare(b.slot.date + b.slot.time));
@@ -37,7 +37,7 @@ export default function Appointments() {
                   </div>
                   <span className={`pill ${STATUS[a.status].cls}`}>{STATUS[a.status].text}</span>
                   <div className="row-actions">
-                    {a.status === 'pending' && <Button type="primary" loading={confirm.isPending && confirm.variables === a.id} onClick={() => confirm.mutate(a.id)}>确认</Button>}
+                    {a.status === 'pending' && <Button type="primary" loading={confirm.isPending && confirm.variables?.id === a.id} onClick={() => confirm.mutate(a)}>确认</Button>}
                     {a.student && <Button onClick={() => setStudent(a.student!.id)}>聊完记一笔</Button>}
                   </div>
                 </div>

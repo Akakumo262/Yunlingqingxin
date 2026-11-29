@@ -24,7 +24,7 @@ export default function ContentReview() {
   const items = data?.items ?? [];
   const item = items.find((i) => i.content.id === cur) ?? items[0];
 
-  const review = useAct((body: object) => api(Routes.contentReview, { params: { id: item!.content.id }, body }), ['reviews'], '已处理');
+  const review = useAct((body: object) => api(Routes.contentReview, { params: { id: item!.content.id }, ifMatch: (item?.content as { version?: number } | undefined)?.version, body }), ['reviews'], '已处理');
   const create = useAct((body: object) => api(Routes.contentCreate, { body }), ['reviews'], '已提交，机审完成后会出现在队列里');
 
   return (

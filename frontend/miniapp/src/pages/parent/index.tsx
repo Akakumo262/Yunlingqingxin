@@ -16,7 +16,7 @@ export default function Parent() {
     api<Announcement[]>(Routes.announcementList).then(setAnns).catch(() => undefined);
   };
   useDidShow(() => {
-    if (!session.me) return void Taro.reLaunch({ url: '/pages/login/index' });
+    if (!session.me || !session.activated) return void Taro.reLaunch({ url: '/pages/login/index' });
     load();
   });
   if (!s) return <View className="page" />;

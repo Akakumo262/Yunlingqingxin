@@ -19,7 +19,7 @@ export default function Exports() {
   const [view, setView] = useState<ExportJob | null>(null);
   const [form] = Form.useForm();
   const ask = useAct((body: object) => api(Routes.exportCreate, { body }), ['exports'], '申请已提交，批准后会通知你');
-  const decide = useAct((v: { id: string; approve: boolean }) => api(Routes.exportApprove, { params: { id: v.id }, body: { approve: v.approve } }), ['exports'], '已处理，申请人会收到通知');
+  const decide = useAct((v: { id: string; version?: number; approve: boolean }) => api(Routes.exportApprove, { params: { id: v.id }, ifMatch: v.version, body: { approve: v.approve } }), ['exports'], '已处理，申请人会收到通知');
   const jobs = data ?? [];
 
   return (
@@ -45,7 +45,7 @@ export default function Exports() {
                 {j.status === 'approved' && <small className="faint">水印：{j.watermark} · {j.expires_at && `${fmtTime(j.expires_at)} 前有效`} · 还能下载 {j.downloads_left} 次</small>}
               </div>
               <div className="row-actions">
-                {j.status === 'pending' && canApprove && !own && <><Button type="primary" onClick={() => decide.mutate({ id: j.id, approve: true })}>批准</Button><Button onClick={() => decide.mutate({ id: j.id, approve: false })}>不批准</Button></>}
+                {j.status === 'pending' && canApprove && !own && <><Button type="primary" onClick={() => decide.mutate({ id: j.id, version: (j as { version?: number }).version, approve: true })}>批准</Button><Button onClick={() => decide.mutate({ id: j.id, version: (j as { version?: number }).version, approve: false })}>不批准</Button></>}
                 {j.status === 'pending' && canApprove && own && <span className="faint">不能批准自己的申请</span>}
                 {j.status === 'approved' && <Button onClick={() => setView(j)}>预览文件</Button>}
               </div>

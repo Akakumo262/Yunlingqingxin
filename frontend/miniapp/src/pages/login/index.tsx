@@ -93,11 +93,11 @@ export default function Login() {
             <View className="muted">学校码</View>
             <Input className="field" style={{ margin: px('6px 0 14px') }} placeholder="问班主任要，演示环境是 YL2026" value={f.school_code} onInput={set('school_code')} />
             <View className="muted">{step === 'activate' ? '学籍号后四位' : '孩子学籍号后四位'}</View>
-            <Input className="field" style={{ margin: px('6px 0 14px') }} type="number" maxlength={4} placeholder="四位数字" value={f.sno_last4} onInput={set('sno_last4')} />
+            <Input className="field" style={{ margin: px('6px 0 14px') }} type="number" maxlength={4} placeholder="四位数字，演示环境是 0002" value={f.sno_last4} onInput={set('sno_last4')} />
             {step === 'bind' && (
               <>
                 <View className="muted">你的手机号</View>
-                <Input className="field" style={{ margin: px('6px 0 14px') }} type="number" maxlength={11} placeholder="用于紧急时联系你" value={f.phone} onInput={set('phone')} />
+                <Input className="field" style={{ margin: px('6px 0 14px') }} type="number" maxlength={11} placeholder="预留手机号，演示环境是 13800000001" value={f.phone} onInput={set('phone')} />
                 <View className="muted">短信验证码</View>
                 <Input className="field" style={{ margin: px('6px 0 14px') }} type="number" maxlength={6} placeholder="演示环境是 123456" value={f.sms_code} onInput={set('sms_code')} />
               </>
