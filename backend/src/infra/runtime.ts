@@ -39,6 +39,10 @@ import { CasesReferralsRepository } from '../modules/cases-referrals/cases-refer
 import { CasesReferralsService } from '../modules/cases-referrals/cases-referrals.service';
 import { ContentCareerRepository } from '../modules/content-career/content-career.repository';
 import { ContentCareerService } from '../modules/content-career/content-career.service';
+import { AiCompanionRepository } from '../modules/ai-companion/ai-companion.repository';
+import { AiCompanionService, PublishedKnowledgeRetriever } from '../modules/ai-companion/ai-companion.service';
+import { GrowthCirclesRepository } from '../modules/growth-circles/growth-circles.repository';
+import { GrowthCirclesService } from '../modules/growth-circles/growth-circles.service';
 
 type JsonRecord = Record<string, unknown>;
 export type RuntimeRequest = {
@@ -126,6 +130,16 @@ const CONTENT_CAREER_ROUTES = new Set<RouteName>([
   'collectionGet',
   'contentAdminList',
 ]);
+const AI_COMPANION_ROUTES = new Set<RouteName>(['aiChat']);
+const GROWTH_CIRCLES_ROUTES = new Set<RouteName>([
+  'circleList',
+  'postList',
+  'postCreate',
+  'postReport',
+  'moderationQueue',
+  'postModerate',
+  'postLike',
+]);
 const SENSITIVE_READS = new Set<RouteName>([
   'alertList',
   'classBoard',
@@ -161,6 +175,8 @@ export class RuntimeService implements OnModuleDestroy {
   public readonly safetyAlertsService: SafetyAlertsService;
   public readonly casesReferralsService: CasesReferralsService;
   public readonly contentCareerService: ContentCareerService;
+  public readonly aiCompanionService: AiCompanionService;
+  public readonly growthCirclesService: GrowthCirclesService;
 
   private readonly seenMockNoticeIds = new Set<string>();
   private readonly breakGlassGrants = new Map<
@@ -266,12 +282,39 @@ export class RuntimeService implements OnModuleDestroy {
       hasBreakGlass: (ctx, caseId, userId) => this.hasActiveBreakGlass(ctx, caseId, userId),
     });
 
+    const aiRepo = new AiCompanionRepository(this.pool, this.crypto);
+    const knowledgeRetriever = new PublishedKnowledgeRetriever({
+      listPublishedContents: (ctx, forStudent) =>
+        this.contentCareerService.listPublishedContentsForKnowledge(ctx, forStudent),
+      listCareerCards: (ctx) => this.contentCareerService.listCareerCardsForKnowledge(ctx),
+    });
+    this.aiCompanionService = new AiCompanionService(aiRepo, knowledgeRetriever, this.audit, {
+      directory: this.directory,
+      hasAiConsent: async (ctx, sid) =>
+        (await identityRepo.consents(ctx, sid)).some((x) => x.purpose === 'ai' && x.granted),
+      triggerCrisisAlert: async (ctx, sid, reason) => {
+        await this.safetyAlertsService.triggerSystemRule(ctx, sid, 'rr2', reason);
+      },
+    });
+
+    const growthCirclesRepo = new GrowthCirclesRepository(this.pool);
+    this.growthCirclesService = new GrowthCirclesService(growthCirclesRepo, this.audit, {
+      directory: this.directory,
+      notifications: this.notifications,
+      hasCommunityConsent: async (ctx, sid) =>
+        (await identityRepo.consents(ctx, sid)).some((x) => x.purpose === 'community' && x.granted),
+      triggerRuleAlert: async (ctx, sid, reason, levelOverride) => {
+        await this.safetyAlertsService.triggerSystemRule(ctx, sid, 'rr2', reason, { levelOverride });
+      },
+    });
+
     this.snapshotInitialMockNotices();
     this.ready = this.initialize();
   }
 
   async onModuleDestroy() {
     this.safetyAlertsService.stop();
+    this.aiCompanionService.stop();
     await this.pool?.end();
   }
 
@@ -546,6 +589,9 @@ export class RuntimeService implements OnModuleDestroy {
       if ((name === 'consentGrant' || name === 'consentRevoke') && account) {
         this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
       }
+      if (name === 'consentRevoke' && params.purpose === 'ai' && dbUser) {
+        await this.aiCompanionService.purgeUserSessions(ctx, dbUser.id);
+      }
       if (name === 'homeGet' && account) {
         const legacy = this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
         if (legacy.status < 300 && legacy.body && typeof legacy.body === 'object') {
@@ -607,7 +653,37 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 8. 其余待迁移模块（阶段七–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案/内容数据
+    // 7.7 阶段七：AI 成长助手独立仓储（ARCH-04 零信任四道防线，停止向 app_runtime.events 冗余双写）
+    if (AI_COMPANION_ROUTES.has(name)) {
+      const response = await this.aiCompanionService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
+        account,
+        tenantId,
+      );
+      return {
+        status: response.status,
+        body: response.body,
+        contentType: response.status >= 400 ? 'application/problem+json' : undefined,
+      };
+    }
+
+    // 7.8 阶段七：成长圈独立仓储（7 路由，停止向 app_runtime.events 冗余双写）
+    if (GROWTH_CIRCLES_ROUTES.has(name)) {
+      const response = await this.growthCirclesService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
+        account,
+        tenantId,
+      );
+      return {
+        status: response.status,
+        body: response.body,
+        contentType: response.status >= 400 ? 'application/problem+json' : undefined,
+      };
+    }
+
+    // 8. 其余待迁移模块（阶段八–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案/内容数据
     if (name === 'classPush' && dbUser) {
       const targetContentId = String((req.body as JsonRecord)?.content_id ?? '').trim();
       if (targetContentId && !(await this.contentCareerService.existsPublishedContent(ctx, targetContentId))) {
@@ -670,16 +746,7 @@ export class RuntimeService implements OnModuleDestroy {
       );
     }
 
-    // 跨模块权威底座联动（AI/圈子危机表达 -> SafetyAlerts；小行动/活动 -> PassportStamp；通知同步）
-    if (name === 'aiChat' && dbUser?.student_id && (response.body as JsonRecord)?.kind === 'crisis') {
-      await this.safetyAlertsService.triggerSystemRule(ctx, dbUser.student_id, 'rr2', 'AI 助手对话中出现需要立即关注的表达');
-    }
-    if (name === 'postCreate' && dbUser?.student_id) {
-      const contentText = String((req.body as JsonRecord)?.content ?? '');
-      if (fixtures.CRISIS_WORDS.some((w) => contentText.includes(w))) {
-        await this.safetyAlertsService.triggerSystemRule(ctx, dbUser.student_id, 'rr2', '成长圈发言中出现需要立即关注的表达');
-      }
-    }
+    // 跨模块权威底座联动（小行动/活动 -> PassportStamp；通知同步）
     if (name === 'microActionDone' && dbUser?.student_id) {
       const dayIdx = Math.floor(Date.now() / 86_400_000) % fixtures.MICRO_ACTIONS.length;
       const actionSeed = fixtures.MICRO_ACTIONS[dayIdx];
@@ -817,6 +884,8 @@ export class RuntimeService implements OnModuleDestroy {
         SAFETY_ROUTES.has(row.route_name) ||
         CASES_REFERRALS_ROUTES.has(row.route_name) ||
         CONTENT_CAREER_ROUTES.has(row.route_name) ||
+        AI_COMPANION_ROUTES.has(row.route_name) ||
+        GROWTH_CIRCLES_ROUTES.has(row.route_name) ||
         row.route_name === 'checkInCreate'
       ) {
         continue;

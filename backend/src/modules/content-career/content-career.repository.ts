@@ -974,8 +974,9 @@ export class ContentCareerRepository {
         clauses.push(`type = $${params.length}`);
       }
       if (filter.region) {
-        params.push(`%${filter.region}%`);
-        clauses.push(`region LIKE $${params.length}`);
+        const escapedRegion = filter.region.replace(/[\\%_]/g, '\\$&');
+        params.push(`%${escapedRegion}%`);
+        clauses.push(`region LIKE $${params.length} ESCAPE '\\'`);
       }
       const res = await client.query(
         `SELECT id, type, title, tagline, region, sections, source, updated_at

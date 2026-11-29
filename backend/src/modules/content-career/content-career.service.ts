@@ -472,6 +472,33 @@ export class ContentCareerService {
     await this.repo.markCompleted(ctx, userId, contentId);
   }
 
+  /** 供 AI 成长助手只读检索已发布内容（学生端排除家长课堂与教师微课） */
+  async listPublishedContentsForKnowledge(
+    ctx: TenantCtx,
+    forStudent: boolean,
+  ): Promise<Array<{ id: string; title: string; summary: string; body: string; tags: string[]; takeaways: string[] }>> {
+    const allowedChannels = forStudent
+      ? CONTENT_CHANNELS.filter((c) => c !== 'parent' && c !== 'teacher')
+      : [...CONTENT_CHANNELS];
+    const rows = await this.repo.listContents(ctx, {
+      status: 'published',
+      allowedChannels,
+    });
+    return rows.map((r) => ({
+      id: r.id,
+      title: r.title,
+      summary: r.summary,
+      body: r.body,
+      tags: [...r.tags],
+      takeaways: [...r.takeaways],
+    }));
+  }
+
+  /** 供 AI 成长助手只读检索已发布生涯卡 */
+  async listCareerCardsForKnowledge(ctx: TenantCtx) {
+    return this.repo.listCareerCards(ctx, {});
+  }
+
   async handle(
     name: RouteName,
     req: ContentCareerRequest,
