@@ -54,14 +54,14 @@
 | 48 | CoreRoutes | postReport | POST | `/posts/:id/report` | independent_pg_repo | M7-growth-circles 独立仓储 |
 | 49 | CoreRoutes | moderationQueue | GET | `/moderation/posts` | independent_pg_repo | M7-growth-circles 独立仓储 |
 | 50 | CoreRoutes | postModerate | POST | `/posts/:id/moderate` | independent_pg_repo | M7-growth-circles 独立仓储 |
-| 51 | CoreRoutes | institutionList | GET | `/institutions` | mock_fallback | M2+ 分模块迁移 |
-| 52 | CoreRoutes | institutionApply | POST | `/institutions/applications` | mock_fallback | M2+ 分模块迁移 |
-| 53 | CoreRoutes | institutionApplications | GET | `/institutions/applications` | mock_fallback | M2+ 分模块迁移 |
-| 54 | CoreRoutes | institutionReview | POST | `/institutions/:id/review` | mock_fallback | M2+ 分模块迁移 |
+| 51 | CoreRoutes | institutionList | GET | `/institutions` | independent_pg_repo | M10-gov-org-region 独立仓储 |
+| 52 | CoreRoutes | institutionApply | POST | `/institutions/applications` | independent_pg_repo | M10-gov-org-region 独立仓储 |
+| 53 | CoreRoutes | institutionApplications | GET | `/institutions/applications` | independent_pg_repo | M10-gov-org-region 独立仓储 |
+| 54 | CoreRoutes | institutionReview | POST | `/institutions/:id/review` | independent_pg_repo | M10-gov-org-region 独立仓储 |
 | 55 | CoreRoutes | orgTree | GET | `/orgs` | independent_pg_repo | M5前置底座-DirectoryRepository |
-| 56 | CoreRoutes | regionReport | GET | `/reports/region` | mock_fallback | M2+ 分模块迁移 |
+| 56 | CoreRoutes | regionReport | GET | `/reports/region` | independent_pg_repo | M10-gov-org-region 独立仓储 |
 | 57 | CoreRoutes | supervisionList | GET | `/supervisions` | independent_pg_repo | M4-safety-alerts 独立仓储 |
-| 58 | CoreRoutes | tenantList | GET | `/tenants` | mock_fallback | M2+ 分模块迁移 |
+| 58 | CoreRoutes | tenantList | GET | `/tenants` | independent_pg_repo | M10-gov-org-region 独立仓储 |
 | 59 | CoreRoutes | auditEvents | GET | `/audit/events` | independent_pg_repo | M5前置底座-串行哈希链审计 |
 | 60 | MoreRoutes | searchAll | GET | `/search` | independent_pg_repo | M6-content-career 独立仓储 |
 | 61 | MoreRoutes | contentFavorite | POST | `/contents/:id/favorite` | independent_pg_repo | M6-content-career 独立仓储 |
@@ -107,17 +107,17 @@
 | 101 | MoreRoutes | assessmentOverview | GET | `/assessments/overview` | independent_pg_repo | M3-assessment 独立仓储 |
 | 102 | MoreRoutes | riskRuleList | GET | `/risk-rules` | independent_pg_repo | M4-safety-alerts 独立仓储 |
 | 103 | MoreRoutes | riskRuleUpdate | PATCH | `/risk-rules/:id` | independent_pg_repo | M4-safety-alerts 独立仓储 |
-| 104 | MoreRoutes | rosterPreview | POST | `/orgs/import/preview` | mock_fallback | M2+ 分模块迁移 |
-| 105 | MoreRoutes | rosterCommit | POST | `/orgs/import/commit` | mock_fallback | M2+ 分模块迁移 |
-| 106 | MoreRoutes | announcementList | GET | `/announcements` | mock_fallback | M2+ 分模块迁移 |
-| 107 | MoreRoutes | announcementCreate | POST | `/announcements` | mock_fallback | M2+ 分模块迁移 |
+| 104 | MoreRoutes | rosterPreview | POST | `/orgs/import/preview` | independent_pg_repo | M10-gov-org-region 独立仓储 |
+| 105 | MoreRoutes | rosterCommit | POST | `/orgs/import/commit` | independent_pg_repo | M10-gov-org-region 独立仓储 |
+| 106 | MoreRoutes | announcementList | GET | `/announcements` | independent_pg_repo | M10-gov-org-region 独立仓储 |
+| 107 | MoreRoutes | announcementCreate | POST | `/announcements` | independent_pg_repo | M10-gov-org-region 独立仓储 |
 | 108 | MoreRoutes | exportCreate | POST | `/exports` | mock_fallback | M2+ 分模块迁移 |
 | 109 | MoreRoutes | exportList | GET | `/exports` | mock_fallback | M2+ 分模块迁移 |
 | 110 | MoreRoutes | exportApprove | POST | `/exports/:id/approve` | mock_fallback | M2+ 分模块迁移 |
 | 111 | MoreRoutes | breakGlass | POST | `/cases/:id/break-glass` | mock_fallback | M2+ 分模块迁移 |
 | 112 | MoreRoutes | accessGrantList | GET | `/access-grants` | mock_fallback | M2+ 分模块迁移 |
 | 113 | MoreRoutes | accessGrantReview | POST | `/access-grants/:id/review` | mock_fallback | M2+ 分模块迁移 |
-| 114 | MoreRoutes | regionDocument | GET | `/reports/region/document` | mock_fallback | M2+ 分模块迁移 |
+| 114 | MoreRoutes | regionDocument | GET | `/reports/region/document` | independent_pg_repo | M10-gov-org-region 独立仓储 |
 | 115 | MoreRoutes | systemHealth | GET | `/admin/health` | mock_fallback | M2+ 分模块迁移 |
 | 116 | MoreRoutes | helpFaqs | GET | `/help/faqs` | mock_fallback | M2+ 分模块迁移 |
 | 117 | MoreRoutes | feedbackCreate | POST | `/feedback` | mock_fallback | M2+ 分模块迁移 |
@@ -125,6 +125,6 @@
 
 ## 汇总
 
-- independent_pg_repo: 98
+- independent_pg_repo: 109
 - partial_pg: 0
-- mock_fallback: 20
+- mock_fallback: 9

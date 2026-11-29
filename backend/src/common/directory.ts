@@ -62,6 +62,8 @@ const ORG_SEEDS: Array<Omit<DirectoryOrgRow, 'tenant_id'>> = [
   { id: 'o-s4', type: 'school', parent_id: 'o-b', name: '演示乡镇中学', code: 'YL2026-S4', student_count: 8, in_tree: true, sort_order: 9 },
   { id: 'c2', type: 'class', parent_id: 'o-s2', name: '八年级（4）班', code: null, student_count: 35, in_tree: false, sort_order: 10 },
   { id: 'c-os4-1', type: 'class', parent_id: 'o-s4', name: '八年级（1）班', code: null, student_count: 8, in_tree: false, sort_order: 11 },
+  { id: 'c-os2-1', type: 'class', parent_id: 'o-s2', name: '七年级（1）班', code: null, student_count: 12, in_tree: false, sort_order: 12 },
+  { id: 'c-os3-1', type: 'class', parent_id: 'o-s3', name: '九年级（2）班', code: null, student_count: 12, in_tree: false, sort_order: 13 },
 ];
 
 /**
@@ -108,6 +110,19 @@ export class DirectoryRepository {
         purposes: ['PUR-01', 'PUR-02'] as PurposeCode[],
         school_id: 'o-s2',
         school_name: '演示第二中学',
+        status: 'active',
+      },
+      {
+        tenant_id: tenantId,
+        id: 't7',
+        account: 'teacher03',
+        name: '赵老师',
+        roles: [Role.headTeacher],
+        purposes: ['PUR-01', 'PUR-02'] as PurposeCode[],
+        school_id: 'o-s3',
+        school_name: '演示第三中学',
+        class_id: 'c-os3-1',
+        class_name: '九年级（2）班',
         status: 'active',
       },
       {
@@ -177,6 +192,38 @@ export class DirectoryRepository {
         status: 'active',
       });
     }
+    for (let k = 0; k < 12; k += 1) {
+      const sno2 = String(2001 + k);
+      students.push({
+        tenant_id: tenantId,
+        id: `s-os2-${k + 1}`,
+        school_id: 'o-s2',
+        school_code: 'YL2026-S2',
+        class_id: 'c-os2-1',
+        class_name: '七年级（1）班',
+        name: `二中生${k + 1}`,
+        nickname: `松涛${k + 1}`,
+        sno_last4: sno2,
+        sno_hmac: this.crypto.hmacLookup(tenantId, 'sno', `G530422${sno2}`),
+        guardian_phone_hmac: this.crypto.hmacLookup(tenantId, 'guardian_phone', `1370000${sno2}`),
+        status: 'active',
+      });
+      const sno3 = String(3001 + k);
+      students.push({
+        tenant_id: tenantId,
+        id: `s-os3-${k + 1}`,
+        school_id: 'o-s3',
+        school_code: 'YL2026-S3',
+        class_id: 'c-os3-1',
+        class_name: '九年级（2）班',
+        name: `三中生${k + 1}`,
+        nickname: `云杉${k + 1}`,
+        sno_last4: sno3,
+        sno_hmac: this.crypto.hmacLookup(tenantId, 'sno', `G530433${sno3}`),
+        guardian_phone_hmac: this.crypto.hmacLookup(tenantId, 'guardian_phone', `1360000${sno3}`),
+        status: 'active',
+      });
+    }
     this.studentsMem.set(tenantId, students);
   }
 
@@ -185,7 +232,7 @@ export class DirectoryRepository {
     if (!this.pool || ctx.tenantId !== fixtures.TENANT_ID || this.seededPgTenants.has(ctx.tenantId)) return;
     await withTenantConnection(this.pool, ctx, async (client) => {
       const countRes = await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM app_runtime.directory_students WHERE tenant_id = $1`, [ctx.tenantId]);
-      if ((countRes.rows[0]?.n ?? 0) >= 44) {
+      if ((countRes.rows[0]?.n ?? 0) >= 68) {
         this.seededPgTenants.add(ctx.tenantId);
         return;
       }
@@ -459,5 +506,137 @@ export class DirectoryRepository {
       throw new Problem(403, 'FORBIDDEN', '只能查看或操作本班学生的数据');
     }
     return student;
+  }
+
+  async findSchoolOrg(ctx: TenantCtx, schoolId?: string | null): Promise<DirectoryOrgRow | null> {
+    if (!schoolId) return null;
+    await this.ensureSeeded(ctx);
+    if (!this.pool) {
+      return (this.orgsMem.get(ctx.tenantId) ?? []).find((o) => o.id === schoolId && o.type === 'school') ?? null;
+    }
+    return withTenantConnection(this.pool, ctx, async (client) => {
+      const r = await client.query<DirectoryOrgRow>(
+        `SELECT * FROM app_runtime.directory_orgs WHERE tenant_id = $1 AND id = $2 AND type = 'school' LIMIT 1`,
+        [ctx.tenantId, schoolId],
+      );
+      return r.rows[0] ?? null;
+    });
+  }
+
+  async findSchoolByCode(ctx: TenantCtx, schoolCode?: string | null): Promise<DirectoryOrgRow | null> {
+    if (!schoolCode) return null;
+    await this.ensureSeeded(ctx);
+    const trimmed = schoolCode.trim();
+    if (!this.pool) {
+      return (this.orgsMem.get(ctx.tenantId) ?? []).find((o) => o.type === 'school' && o.code === trimmed) ?? null;
+    }
+    return withTenantConnection(this.pool, ctx, async (client) => {
+      const r = await client.query<DirectoryOrgRow>(
+        `SELECT * FROM app_runtime.directory_orgs WHERE tenant_id = $1 AND type = 'school' AND code = $2 LIMIT 1`,
+        [ctx.tenantId, trimmed],
+      );
+      return r.rows[0] ?? null;
+    });
+  }
+
+  async listSchools(ctx: TenantCtx): Promise<DirectoryOrgRow[]> {
+    await this.ensureSeeded(ctx);
+    if (!this.pool) {
+      return (this.orgsMem.get(ctx.tenantId) ?? [])
+        .filter((o) => o.type === 'school')
+        .sort((a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id));
+    }
+    return withTenantConnection(this.pool, ctx, async (client) => {
+      const r = await client.query<DirectoryOrgRow>(
+        `SELECT * FROM app_runtime.directory_orgs WHERE tenant_id = $1 AND type = 'school' ORDER BY sort_order ASC, id ASC`,
+        [ctx.tenantId],
+      );
+      return r.rows;
+    });
+  }
+
+  async findStudentBySnoHmac(ctx: TenantCtx, snoHmac: string): Promise<DirectoryStudentRow | null> {
+    if (!snoHmac) return null;
+    await this.ensureSeeded(ctx);
+    if (!this.pool) {
+      return (this.studentsMem.get(ctx.tenantId) ?? []).find((s) => s.sno_hmac === snoHmac) ?? null;
+    }
+    return withTenantConnection(this.pool, ctx, async (client) => {
+      const r = await client.query<DirectoryStudentRow>(
+        `SELECT * FROM app_runtime.directory_students WHERE tenant_id = $1 AND sno_hmac = $2 LIMIT 1`,
+        [ctx.tenantId, snoHmac],
+      );
+      return r.rows[0] ?? null;
+    });
+  }
+
+  async listAllUsers(ctx: TenantCtx): Promise<DirectoryUserRow[]> {
+    await this.ensureSeeded(ctx);
+    if (!this.pool) {
+      return (this.usersMem.get(ctx.tenantId) ?? []).filter((u) => u.status === 'active');
+    }
+    return withTenantConnection(this.pool, ctx, async (client) => {
+      const r = await client.query(
+        `SELECT * FROM app_runtime.directory_users WHERE tenant_id = $1 AND status = 'active' ORDER BY id ASC`,
+        [ctx.tenantId],
+      );
+      return r.rows.map((row) => this.normalizeUserRow(row));
+    });
+  }
+
+  /**
+   * 离线模式（pool === null）下同步 rosterCommit 写入的班级、学生与学生账号（保持 user.id === student_id）。
+   */
+  syncImportedRosterInMemory(
+    tenantId: string,
+    payload: {
+      newOrgs: DirectoryOrgRow[];
+      upsertedStudents: DirectoryStudentRow[];
+      upsertedUsers: DirectoryUserRow[];
+      schoolId: string;
+      newlyInsertedByClass: Map<string, number>;
+    },
+  ): void {
+    this.seedMemoryTenant(tenantId);
+    const orgs = this.orgsMem.get(tenantId) ?? [];
+    for (const org of payload.newOrgs) {
+      if (!orgs.some((o) => o.id === org.id)) {
+        orgs.push({ ...org, tenant_id: tenantId });
+      }
+    }
+    let totalAdded = 0;
+    for (const [cid, delta] of payload.newlyInsertedByClass.entries()) {
+      totalAdded += delta;
+      const cls = orgs.find((o) => o.id === cid);
+      if (cls) cls.student_count += delta;
+    }
+    if (totalAdded > 0) {
+      const sch = orgs.find((o) => o.id === payload.schoolId && o.type === 'school');
+      if (sch) sch.student_count += totalAdded;
+    }
+    this.orgsMem.set(tenantId, orgs);
+
+    const students = this.studentsMem.get(tenantId) ?? [];
+    for (const stu of payload.upsertedStudents) {
+      const idx = students.findIndex((x) => x.id === stu.id);
+      if (idx >= 0) students[idx] = { ...stu, tenant_id: tenantId };
+      else students.push({ ...stu, tenant_id: tenantId });
+    }
+    this.studentsMem.set(tenantId, students);
+
+    const users = this.usersMem.get(tenantId) ?? [];
+    for (const u of payload.upsertedUsers) {
+      const idx = users.findIndex((x) => x.id === u.id || x.account === u.account);
+      if (idx >= 0) users[idx] = { ...u, tenant_id: tenantId };
+      else users.push({ ...u, tenant_id: tenantId });
+    }
+    this.usersMem.set(tenantId, users);
+  }
+
+  listOrgsInMemory(tenantId: string): DirectoryOrgRow[] {
+    if (!this.orgsMem.has(tenantId) && tenantId === fixtures.TENANT_ID) {
+      this.seedMemoryTenant(tenantId);
+    }
+    return (this.orgsMem.get(tenantId) ?? []).map((o) => ({ ...o }));
   }
 }
