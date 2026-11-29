@@ -43,6 +43,8 @@ import { GrowthCirclesRepository } from '../modules/growth-circles/growth-circle
 import { GrowthCirclesService } from '../modules/growth-circles/growth-circles.service';
 import { PlansActivitiesRepository } from '../modules/plans-activities/plans-activities.repository';
 import { PlansActivitiesService } from '../modules/plans-activities/plans-activities.service';
+import { CollabFollowupRepository } from '../modules/collab-followup/collab-followup.repository';
+import { CollabFollowupService } from '../modules/collab-followup/collab-followup.service';
 
 type JsonRecord = Record<string, unknown>;
 export type RuntimeRequest = {
@@ -156,6 +158,19 @@ const PLANS_ACTIVITIES_ROUTES = new Set<RouteName>([
   'activityRoster',
   'activityWitness',
 ]);
+const COLLAB_FOLLOWUP_ROUTES = new Set<RouteName>([
+  'appointmentSlots',
+  'appointmentCreate',
+  'appointmentList',
+  'appointmentConfirm',
+  'appointmentCancel',
+  'noteList',
+  'noteCreate',
+  'noteReply',
+  'classPush',
+  'classPushList',
+  'followUps',
+]);
 const SENSITIVE_READS = new Set<RouteName>([
   'alertList',
   'classBoard',
@@ -194,6 +209,7 @@ export class RuntimeService implements OnModuleDestroy {
   public readonly aiCompanionService: AiCompanionService;
   public readonly growthCirclesService: GrowthCirclesService;
   public readonly plansActivitiesService: PlansActivitiesService;
+  public readonly collabFollowupService: CollabFollowupService;
 
   private readonly seenMockNoticeIds = new Set<string>();
   private readonly breakGlassGrants = new Map<
@@ -230,6 +246,7 @@ export class RuntimeService implements OnModuleDestroy {
     const casesRepo = new CasesReferralsRepository(this.pool, this.crypto);
     const contentCareerRepo = new ContentCareerRepository(this.pool);
     const plansActivitiesRepo = new PlansActivitiesRepository(this.pool, this.crypto);
+    const collabFollowupRepo = new CollabFollowupRepository(this.pool, this.crypto);
 
     this.plansActivitiesService = new PlansActivitiesService(plansActivitiesRepo, this.audit, {
       directory: this.directory,
@@ -243,6 +260,19 @@ export class RuntimeService implements OnModuleDestroy {
       directory: this.directory,
       passportStamp: this.passportStamp,
       searchActivities: (actor, q) => this.plansActivitiesService.searchActivitiesForActor(actor, q),
+    });
+
+    this.collabFollowupService = new CollabFollowupService(collabFollowupRepo, this.audit, {
+      directory: this.directory,
+      notifications: this.notifications,
+      getGuardianChildren: (ctx, acc) => identityRepo.getGuardianChildren(ctx, acc),
+      guardianUserIdsFor: (ctx, sid) => identityRepo.guardianUserIdsForStudent(ctx, sid),
+      resolveContentForClassPush: (ctx, cid) => this.contentCareerService.resolveContentForClassPush(ctx, cid),
+      getPublishedClassPushCard: (ctx, cid, viewer) =>
+        this.contentCareerService.getPublishedClassPushCard(ctx, cid, viewer),
+      countCompletedByUsers: (ctx, cid, uids) => this.contentCareerService.countCompletedByUsers(ctx, cid, uids),
+      listObservations: (ctx, sid) => safetyRepo.listObservations(ctx, sid),
+      listCaseFollowUps: (ctx, actor) => this.casesReferralsService.listFollowUpItems(ctx, actor),
     });
 
     this.safetyAlertsService = new SafetyAlertsService(
@@ -274,6 +304,8 @@ export class RuntimeService implements OnModuleDestroy {
       recommendContentsForHome: (ctx, user) => this.contentCareerService.recommendForHome(ctx, user),
       listParentCourses: (ctx, user) => this.contentCareerService.listParentCourses(ctx, user),
       getPlansActivitiesForHome: (ctx, user) => this.plansActivitiesService.getHomeSnapshot(ctx, user),
+      listClassPushesForHome: (ctx, user) => this.collabFollowupService.listClassPushesForHome(ctx, user),
+      countUnreadNotesForGuardian: (ctx, sid) => this.collabFollowupService.countUnreadNotesForGuardian(ctx, sid),
     });
 
     this.assessmentService = new AssessmentService(
@@ -473,7 +505,11 @@ export class RuntimeService implements OnModuleDestroy {
         Boolean(params.id) &&
         found.roles.includes('school_leader' as Role) &&
         (await this.hasActiveBreakGlass({ tenantId: found.tenant_id, userId: found.id }, params.id, found.id));
-      if (!hasRole && !hasLeaderBreakGlass) {
+      const hasPsyAppointmentCancel =
+        !hasRole &&
+        name === 'appointmentCancel' &&
+        found.roles.includes('psychologist' as Role);
+      if (!hasRole && !hasLeaderBreakGlass && !hasPsyAppointmentCancel) {
         await this.audit.recordPersistent(
           {
             actorId: found.id,
@@ -607,7 +643,7 @@ export class RuntimeService implements OnModuleDestroy {
         return { status: response.status, body: response.body, contentType: 'application/problem+json' };
       }
 
-      // 仅对尚未迁移模块（学习计划/五育活动/班级推送/小行动状态）做薄内存桥接，不污染 guardianBind/passport/guardianSummary
+      // 仅对尚未迁移模块同步同意状态到内存模拟态，不污染 guardianBind/passport/guardianSummary/homeGet
       if ((name === 'consentGrant' || name === 'consentRevoke') && account) {
         this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
       }
@@ -623,27 +659,6 @@ export class RuntimeService implements OnModuleDestroy {
         }
         for (const uid of purgeUserIds) {
           await this.aiCompanionService.purgeUserSessions(ctx, uid);
-        }
-      }
-      if (name === 'homeGet' && account) {
-        const legacy = this.mock.call(name, { token: `mock.${account}`, purpose: sentPurpose, params, query: req.query ?? {}, body: req.body });
-        if (legacy.status < 300 && legacy.body && typeof legacy.body === 'object') {
-          const lb = legacy.body as JsonRecord;
-          const own = response.body as JsonRecord;
-          const rawPushes = Array.isArray(lb.from_teacher) ? (lb.from_teacher as JsonRecord[]) : [];
-          const hydratedFromTeacher: JsonRecord[] = [];
-          if (dbUser) {
-            for (const p of rawPushes) {
-              const cid = String((p.content as JsonRecord | undefined)?.id ?? '');
-              if (!cid) continue;
-              const pgCard = await this.contentCareerService.getPublishedCardForActor(ctx, dbUser, cid);
-              if (pgCard) hydratedFromTeacher.push({ ...p, content: pgCard });
-            }
-          }
-          response.body = {
-            ...own,
-            from_teacher: dbUser ? hydratedFromTeacher : rawPushes,
-          };
         }
       }
       if (AUTH_ROUTES.has(name)) {
@@ -728,13 +743,22 @@ export class RuntimeService implements OnModuleDestroy {
       };
     }
 
-    // 8. 其余待迁移模块（阶段九–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案/内容数据
-    if (name === 'classPush' && dbUser) {
-      const targetContentId = String((req.body as JsonRecord)?.content_id ?? '').trim();
-      if (targetContentId && !(await this.contentCareerService.existsPublishedContent(ctx, targetContentId))) {
-        throw new Problem(404, 'NOT_FOUND', '内容不存在');
-      }
+    // 7.10 阶段九：心理预约 + 家校沟通单 + 班级推送与跟进回访独立仓储（11 路由，停止向 app_runtime.events 冗余双写）
+    if (COLLAB_FOLLOWUP_ROUTES.has(name)) {
+      const response = await this.collabFollowupService.handle(
+        name,
+        { purpose: sentPurpose, params, query: req.query ?? {}, body: req.body, headers: req.headers, requestId },
+        account,
+        tenantId,
+      );
+      return {
+        status: response.status,
+        body: response.body,
+        contentType: response.status >= 400 ? 'application/problem+json' : undefined,
+      };
     }
+
+    // 8. 其余待迁移模块（阶段十–十四）：仅服务端内部构造 mock.<account> 调用参考实现，并桥接真库个案数据
     let breakGlassTarget: { id: string; case_no: string } | null = null;
     if (name === 'breakGlass' && dbUser) {
       const meta = await this.casesReferralsService.findCaseMetaForBridge(ctx, dbUser, params.id, sentPurpose, requestId);
@@ -782,13 +806,6 @@ export class RuntimeService implements OnModuleDestroy {
         granteeAccount: dbUser.account,
         expiresAtMs: Date.parse(String(grantBody.expires_at ?? '')),
       });
-    }
-    if (name === 'followUps' && dbUser && Array.isArray(response.body)) {
-      const talkOnly = (response.body as JsonRecord[]).filter((item) => item.from === 'talk');
-      const pgFollowUps = await this.casesReferralsService.listFollowUpItems(ctx, dbUser);
-      response.body = [...talkOnly, ...pgFollowUps].sort((a, b) =>
-        String(a.due_at ?? '').localeCompare(String(b.due_at ?? '')),
-      );
     }
 
     // 跨模块通知同步（尚未迁移至独立仓储的过渡模块）
@@ -877,6 +894,7 @@ export class RuntimeService implements OnModuleDestroy {
         AI_COMPANION_ROUTES.has(row.route_name) ||
         GROWTH_CIRCLES_ROUTES.has(row.route_name) ||
         PLANS_ACTIVITIES_ROUTES.has(row.route_name) ||
+        COLLAB_FOLLOWUP_ROUTES.has(row.route_name) ||
         row.route_name === 'checkInCreate'
       ) {
         continue;

@@ -324,7 +324,7 @@ export class PlansActivitiesService {
   ): Promise<void> {
     if (!activity.school_id) return;
     const actorSchoolId = await this.resolveActorSchoolId(ctx, user);
-    if (actorSchoolId && actorSchoolId !== activity.school_id) {
+    if (!actorSchoolId || actorSchoolId !== activity.school_id) {
       await this.recordAuditDeny(user, routeName, purpose, activity.id, requestId, {
         reason: 'cross_school_activity_denied',
       });
@@ -783,6 +783,7 @@ export class PlansActivitiesService {
 
         const isCommittee = u.roles.includes(Role.committee);
         const isCommunity = u.roles.includes(Role.community);
+        const isSchoolTeacher = u.roles.includes(Role.headTeacher) || u.roles.includes(Role.psychologist);
         let effectiveOrganizerType: OrganizerType = b.organizer_type ?? 'school';
         if (rawInput.organizer_type === undefined) {
           if (isCommittee) effectiveOrganizerType = 'committee';
@@ -790,17 +791,34 @@ export class PlansActivitiesService {
           else effectiveOrganizerType = 'school';
         }
 
-        // 校内教师仅允许创建本校活动，严禁伪造团委/社区活动类型
-        if (!isCommittee && !isCommunity && effectiveOrganizerType !== 'school') {
+        // 校内教师仅允许创建本校活动，非校内角色严禁伪造学校或其他组织类型活动
+        const allowedForRole =
+          (effectiveOrganizerType === 'school' && isSchoolTeacher) ||
+          (effectiveOrganizerType === 'committee' && isCommittee) ||
+          (effectiveOrganizerType === 'community' && isCommunity);
+        if (!allowedForRole) {
           await this.recordAuditDeny(u, name, req.purpose, null, req.requestId, {
             reason: 'invalid_organizer_type_for_role',
           });
-          throw new Problem(403, 'FORBIDDEN', '校内教师只能发布学校活动');
+          throw new Problem(
+            403,
+            'FORBIDDEN',
+            effectiveOrganizerType === 'school' ? '非校内教师不能发布学校活动' : '当前角色无权发布该组织类型的活动',
+          );
         }
 
         const ctx = this.ctxFor(u);
         const actorSchoolId = await this.resolveActorSchoolId(ctx, u);
-        const schoolId = effectiveOrganizerType === 'school' ? (actorSchoolId ?? 'o-s1') : null;
+        let schoolId: string | null = null;
+        if (effectiveOrganizerType === 'school') {
+          if (!actorSchoolId) {
+            await this.recordAuditDeny(u, name, req.purpose, null, req.requestId, {
+              reason: 'missing_actor_school_id',
+            });
+            throw new Problem(403, 'FORBIDDEN', '当前账号未绑定所属学校，无法发布校内活动');
+          }
+          schoolId = actorSchoolId;
+        }
         const ownerRoles: Role[] =
           effectiveOrganizerType === 'school'
             ? [Role.headTeacher, Role.psychologist]

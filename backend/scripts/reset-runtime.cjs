@@ -83,6 +83,11 @@ const pool = new Pool({ connectionString: url });
       app_runtime.activities,
       app_runtime.activity_signups,
       app_runtime.activity_witness_logs,
+      app_runtime.appointment_slots,
+      app_runtime.appointments,
+      app_runtime.home_school_notes,
+      app_runtime.home_school_note_replies,
+      app_runtime.class_pushes,
       app_runtime.notifications,
       app_runtime.guardian_task_progress,
       app_runtime.tenant_registry,
@@ -808,8 +813,158 @@ const pool = new Pool({ connectionString: url });
       }
     }
 
+    // 14. Seed Safety Observations (ob1..ob3, encrypted via safety_alerts + AAD) for followUps & studentCard
+    const observationSeeds = [
+      ['ob1', 's3', 'break', ['emotion', 'study'], '课间一个人坐在座位上，作业连续三天晚交。', 'talk_again', '李老师', new Date(now - 2 * DAY).toISOString()],
+      ['ob2', 's5', 'after_class', ['emotion', 'relationship'], '和同桌起了冲突后两天没说话，自述晚上睡不好。', 'refer_psychologist', '李老师', new Date(now - 3 * DAY).toISOString()],
+      ['ob3', 's12', 'break', ['study'], '最近数学作业正确率明显提高，主动来问了两次题。', 'keep_watching', '李老师', new Date(now - 4 * DAY).toISOString()],
+    ];
+    for (const [obId, sid, scene, dims, noteText, nextStep, tName, atIso] of observationSeeds) {
+      const obEnc = encryptEnvelope('safety_alerts', noteText, {
+        tenantId: tid,
+        table: 'app_runtime.safety_observations',
+        recordId: obId,
+        subjectId: sid,
+        field: 'note',
+      });
+      await client.query(
+        `INSERT INTO app_runtime.safety_observations
+           (tenant_id, id, student_id, scene, dimensions, note_ciphertext, note_iv, note_tag, key_version, next_step, teacher_name, created_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, 1, $9, $10, $11::timestamptz)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           student_id = EXCLUDED.student_id, scene = EXCLUDED.scene, dimensions = EXCLUDED.dimensions,
+           note_ciphertext = EXCLUDED.note_ciphertext, note_iv = EXCLUDED.note_iv, note_tag = EXCLUDED.note_tag,
+           key_version = 1, next_step = EXCLUDED.next_step, teacher_name = EXCLUDED.teacher_name, created_at = EXCLUDED.created_at`,
+        [tid, obId, sid, scene, JSON.stringify(dims), obEnc.ciphertext, obEnc.iv, obEnc.tag, nextStep, tName, atIso],
+      );
+    }
+
+    // 15. Seed Stage 9 Appointments, Home-School Notes & Class Pushes (zero plaintext sensitive columns; preserve cnt.*)
+    const slotSeeds = [];
+    for (let d = 1; slotSeeds.length < 8; d += 1) {
+      const day = new Date(now + d * DAY);
+      if (day.getDay() === 0 || day.getDay() === 6) continue;
+      const dateStr = day.toISOString().slice(0, 10);
+      for (const slotTime of ['12:30—13:00', '16:40—17:10']) {
+        slotSeeds.push({
+          id: `sl${slotSeeds.length + 1}`,
+          schoolId: 'o-s1',
+          counselorId: 't2',
+          counselorName: '周老师',
+          slotDate: dateStr,
+          slotTime,
+          place: '综合楼二楼 心理辅导室',
+          available: slotSeeds.length !== 1,
+        });
+      }
+    }
+    slotSeeds.push({
+      id: 'sl-os2-1',
+      schoolId: 'o-s2',
+      counselorId: 't6',
+      counselorName: '林老师',
+      slotDate: slotSeeds[0].slotDate,
+      slotTime: '12:30—13:00',
+      place: '二中办公楼三楼 心理室',
+      available: true,
+    });
+
+    for (const sl of slotSeeds) {
+      await client.query(
+        `INSERT INTO app_runtime.appointment_slots
+           (tenant_id, id, school_id, counselor_id, counselor_name, slot_date, slot_time, place, available, version)
+         VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8, $9, 1)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           school_id = EXCLUDED.school_id, counselor_id = EXCLUDED.counselor_id, counselor_name = EXCLUDED.counselor_name,
+           slot_date = EXCLUDED.slot_date, slot_time = EXCLUDED.slot_time, place = EXCLUDED.place,
+           available = EXCLUDED.available, version = 1, updated_at = now()`,
+        [tid, sl.id, sl.schoolId, sl.counselorId, sl.counselorName, sl.slotDate, sl.slotTime, sl.place, sl.available],
+      );
+    }
+
+    const ap1NoteEnc = encryptEnvelope('collab_followup', '想聊聊和同桌的事', {
+      tenantId: tid,
+      table: 'app_runtime.appointments',
+      recordId: 'ap1',
+      subjectId: 's8',
+      field: 'note',
+    });
+    const ap1CreatedAt = new Date(now - 1 * DAY).toISOString();
+    const ap1ConfirmedAt = new Date(now - 1 * DAY + HOUR).toISOString();
+    await client.query(
+      `INSERT INTO app_runtime.appointments
+         (tenant_id, id, slot_id, school_id, counselor_id, student_id, topic, status,
+          note_ciphertext, note_iv, note_tag, key_version, version, confirmed_at, created_at, updated_at)
+       VALUES ($1, 'ap1', 'sl2', 'o-s1', 't2', 's8', 'peer', 'confirmed',
+               $2, $3, $4, 1, 1, $5::timestamptz, $6::timestamptz, $5::timestamptz)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET
+         slot_id = EXCLUDED.slot_id, status = EXCLUDED.status,
+         note_ciphertext = EXCLUDED.note_ciphertext, note_iv = EXCLUDED.note_iv, note_tag = EXCLUDED.note_tag,
+         key_version = 1, version = 1, confirmed_at = EXCLUDED.confirmed_at, cancelled_at = NULL`,
+      [tid, ap1NoteEnc.ciphertext, ap1NoteEnc.iv, ap1NoteEnc.tag, ap1ConfirmedAt, ap1CreatedAt],
+    );
+
+    const no1Enc = encryptEnvelope(
+      'collab_followup',
+      '青禾这周主动帮同学讲了一道数学题，讲得很清楚。想让您也知道。',
+      { tenantId: tid, table: 'app_runtime.home_school_notes', recordId: 'no1', subjectId: 's1', field: 'content' },
+    );
+    const no1At = new Date(now - 1 * DAY).toISOString();
+    await client.query(
+      `INSERT INTO app_runtime.home_school_notes
+         (tenant_id, id, school_id, class_id, student_id, teacher_id, from_name, kind,
+          content_ciphertext, content_iv, content_tag, key_version, read_at, replied_at, version, created_at, updated_at)
+       VALUES ($1, 'no1', 'o-s1', $2, 's1', 't1', '李老师', 'praise',
+               $3, $4, $5, 1, NULL, NULL, 1, $6::timestamptz, $6::timestamptz)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET
+         content_ciphertext = EXCLUDED.content_ciphertext, content_iv = EXCLUDED.content_iv, content_tag = EXCLUDED.content_tag,
+         read_at = NULL, replied_at = NULL, version = 1, updated_at = EXCLUDED.updated_at`,
+      [tid, fixtures.CLASS_ID, no1Enc.ciphertext, no1Enc.iv, no1Enc.tag, no1At],
+    );
+
+    const no2Enc = encryptEnvelope(
+      'collab_followup',
+      '小满最近上课容易走神。想了解一下他在家里睡觉、吃饭有没有变化。',
+      { tenantId: tid, table: 'app_runtime.home_school_notes', recordId: 'no2', subjectId: 's3', field: 'content' },
+    );
+    const no2At = new Date(now - 2 * DAY).toISOString();
+    const no2ReadAt = new Date(now - 2 * DAY + 3 * HOUR).toISOString();
+    const no2ReplyAt = new Date(now - 2 * DAY + 4 * HOUR).toISOString();
+    await client.query(
+      `INSERT INTO app_runtime.home_school_notes
+         (tenant_id, id, school_id, class_id, student_id, teacher_id, from_name, kind,
+          content_ciphertext, content_iv, content_tag, key_version, read_at, replied_at, version, created_at, updated_at)
+       VALUES ($1, 'no2', 'o-s1', $2, 's3', 't1', '李老师', 'care',
+               $3, $4, $5, 1, $6::timestamptz, $7::timestamptz, 2, $8::timestamptz, $7::timestamptz)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET
+         content_ciphertext = EXCLUDED.content_ciphertext, content_iv = EXCLUDED.content_iv, content_tag = EXCLUDED.content_tag,
+         read_at = EXCLUDED.read_at, replied_at = EXCLUDED.replied_at, version = 2, updated_at = EXCLUDED.updated_at`,
+      [tid, fixtures.CLASS_ID, no2Enc.ciphertext, no2Enc.iv, no2Enc.tag, no2ReadAt, no2ReplyAt, no2At],
+    );
+
+    const nr2Enc = encryptEnvelope(
+      'collab_followup',
+      '老师好，他这几天确实睡得晚，我们在外地，晚上打电话多问问。',
+      { tenantId: tid, table: 'app_runtime.home_school_note_replies', recordId: 'nr-seed-no2', subjectId: 's3', field: 'body' },
+    );
+    await client.query(
+      `INSERT INTO app_runtime.home_school_note_replies
+         (tenant_id, id, note_id, student_id, guardian_id, body_ciphertext, body_iv, body_tag, key_version, created_at)
+       VALUES ($1, 'nr-seed-no2', 'no2', 's3', 'g-seed-s3', $2, $3, $4, 1, $5::timestamptz)
+       ON CONFLICT (tenant_id, id) DO NOTHING`,
+      [tid, nr2Enc.ciphertext, nr2Enc.iv, nr2Enc.tag, no2ReplyAt],
+    );
+
+    await client.query(
+      `INSERT INTO app_runtime.class_pushes
+         (tenant_id, id, school_id, class_id, content_id, teacher_id, teacher_name, message, base_completed_count, created_at)
+       VALUES ($1, 'pu1', 'o-s1', $2, 'lrn12', 't1', '李老师', '下周月考，考前可以看看这篇。', 14, $3::timestamptz)
+       ON CONFLICT (tenant_id, id) DO NOTHING`,
+      [tid, fixtures.CLASS_ID, new Date(now - 1 * DAY).toISOString()],
+    );
+
     await client.query('COMMIT');
-    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办、个案转介、内容生涯、成长圈与计划五育活动）');
+    console.log('运行期全表已清空并重灌权威演示种子（名册、通知、护照、打卡、测评样本、安全规则、督办、观察、个案转介、内容生涯、成长圈、计划活动与协同回访）');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;

@@ -11,6 +11,7 @@ import {
   PasswordLoginReq,
   WechatLoginReq,
   type ActivityCard,
+  type ClassPush,
   type ConsentItem,
   type ContentCard,
   type GuardianSummary,
@@ -434,6 +435,8 @@ export interface IdentityDailyDeps {
     plan: HomeFeed['plan'];
     activities: ActivityCard[];
   }>;
+  listClassPushesForHome?: (ctx: TenantCtx, user: DirectoryUserRow) => Promise<ClassPush[]>;
+  countUnreadNotesForGuardian?: (ctx: TenantCtx, studentId: string) => Promise<number>;
 }
 
 export class IdentityDailyService {
@@ -718,6 +721,9 @@ export class IdentityDailyService {
         ];
         const taskDone = await this.repo.isGuardianTaskDone(ctx, u.id, weekKey);
         const unread = await this.repo.notifications.unreadCount(ctx, u.id);
+        const notesUnread = this.deps.countUnreadNotesForGuardian
+          ? await this.deps.countUnreadNotesForGuardian(childCtx, child.id)
+          : 0;
         const courses = this.deps.listParentCourses
           ? await this.deps.listParentCourses(ctx, u)
           : fixtures.CONTENTS.filter((x: any) => x.status === 'published' && x.channel === 'parent').map((x: any) => toContentCard(x));
@@ -748,7 +754,7 @@ export class IdentityDailyService {
                 ],
               }
             : null,
-          notes_unread: 0,
+          notes_unread: notesUnread,
           unread,
         };
         await this.auditedAllow(u, 'guardian.summary', expected, child.id, r.requestId);
@@ -864,12 +870,15 @@ export class IdentityDailyService {
               plan: null,
               activities: [],
             };
+        const fromTeacher = this.deps.listClassPushesForHome
+          ? await this.deps.listClassPushesForHome(ctx, u)
+          : [];
         const home: HomeFeed = {
           today_check_in: todayCheckIn,
           week,
           micro_action: plansActivities.micro_action,
           recommended,
-          from_teacher: [],
+          from_teacher: fromTeacher,
           plan: plansActivities.plan,
           activities: plansActivities.activities,
           unread,

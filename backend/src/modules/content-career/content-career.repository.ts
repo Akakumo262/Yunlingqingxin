@@ -908,6 +908,31 @@ export class ContentCareerRepository {
     });
   }
 
+  async countCompletedByUsers(ctx: TenantCtx, contentId: string, userIds: string[]): Promise<number> {
+    if (!userIds.length) return 0;
+    const uniqueIds = [...new Set(userIds)];
+    if (!this.pool) {
+      let count = 0;
+      for (const uid of uniqueIds) {
+        if (this.completionsMem.get(this.uk(ctx.tenantId, uid))?.has(contentId)) {
+          count += 1;
+        }
+      }
+      return count;
+    }
+
+    return withTenantConnection(this.pool, ctx, async (client) => {
+      await this.ensureDemoSeeded(ctx, client);
+      const res = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n
+           FROM app_runtime.content_completions
+          WHERE tenant_id = $1 AND content_id = $2 AND user_id = ANY($3::text[])`,
+        [ctx.tenantId, contentId, uniqueIds],
+      );
+      return Number(res.rows[0]?.n ?? 0);
+    });
+  }
+
   async saveFeedback(ctx: TenantCtx, userId: string, contentId: string, useful: boolean): Promise<{ useful: boolean }> {
     if (!this.pool) {
       this.feedbacksMem.set(this.uck(ctx.tenantId, userId, contentId), useful);

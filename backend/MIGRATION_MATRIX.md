@@ -91,17 +91,17 @@
 | 85 | MoreRoutes | noticeRead | POST | `/notifications/:id/read` | independent_pg_repo | M5前置底座-NotificationService |
 | 86 | MoreRoutes | noticeReadAll | POST | `/notifications/read-all` | independent_pg_repo | M5前置底座-NotificationService |
 | 87 | MoreRoutes | helpRequests | GET | `/me/help-requests` | independent_pg_repo | M4-safety-alerts 独立仓储 |
-| 88 | MoreRoutes | appointmentSlots | GET | `/appointments/slots` | mock_fallback | M2+ 分模块迁移 |
-| 89 | MoreRoutes | appointmentCreate | POST | `/appointments` | mock_fallback | M2+ 分模块迁移 |
-| 90 | MoreRoutes | appointmentList | GET | `/appointments` | mock_fallback | M2+ 分模块迁移 |
-| 91 | MoreRoutes | appointmentConfirm | POST | `/appointments/:id/confirm` | mock_fallback | M2+ 分模块迁移 |
-| 92 | MoreRoutes | appointmentCancel | DELETE | `/appointments/:id` | mock_fallback | M2+ 分模块迁移 |
-| 93 | MoreRoutes | noteList | GET | `/notes` | mock_fallback | M2+ 分模块迁移 |
-| 94 | MoreRoutes | noteCreate | POST | `/notes` | mock_fallback | M2+ 分模块迁移 |
-| 95 | MoreRoutes | noteReply | POST | `/notes/:id/reply` | mock_fallback | M2+ 分模块迁移 |
-| 96 | MoreRoutes | classPush | POST | `/classes/:id/pushes` | mock_fallback | M2+ 分模块迁移 |
-| 97 | MoreRoutes | classPushList | GET | `/classes/:id/pushes` | mock_fallback | M2+ 分模块迁移 |
-| 98 | MoreRoutes | followUps | GET | `/follow-ups` | mock_fallback | M2+ 分模块迁移 |
+| 88 | MoreRoutes | appointmentSlots | GET | `/appointments/slots` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 89 | MoreRoutes | appointmentCreate | POST | `/appointments` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 90 | MoreRoutes | appointmentList | GET | `/appointments` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 91 | MoreRoutes | appointmentConfirm | POST | `/appointments/:id/confirm` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 92 | MoreRoutes | appointmentCancel | DELETE | `/appointments/:id` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 93 | MoreRoutes | noteList | GET | `/notes` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 94 | MoreRoutes | noteCreate | POST | `/notes` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 95 | MoreRoutes | noteReply | POST | `/notes/:id/reply` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 96 | MoreRoutes | classPush | POST | `/classes/:id/pushes` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 97 | MoreRoutes | classPushList | GET | `/classes/:id/pushes` | independent_pg_repo | M9-collab-followup 独立仓储 |
+| 98 | MoreRoutes | followUps | GET | `/follow-ups` | independent_pg_repo | M9-collab-followup 独立仓储 |
 | 99 | MoreRoutes | guardianTaskDone | POST | `/guardian/tasks/done` | independent_pg_repo | M2+ 分模块迁移 |
 | 100 | MoreRoutes | assessmentHistory | GET | `/assessment-sessions` | independent_pg_repo | M3-assessment 独立仓储 |
 | 101 | MoreRoutes | assessmentOverview | GET | `/assessments/overview` | independent_pg_repo | M3-assessment 独立仓储 |
@@ -125,6 +125,6 @@
 
 ## 汇总
 
-- independent_pg_repo: 87
+- independent_pg_repo: 98
 - partial_pg: 0
-- mock_fallback: 31
+- mock_fallback: 20

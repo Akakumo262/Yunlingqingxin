@@ -420,6 +420,54 @@ export class ContentCareerService {
     return Boolean(row && row.status === 'published');
   }
 
+  /** 供阶段九 classPush 强校验目标内容已发布且属于面向学生可见频道（排除家长课堂与教师微课） */
+  async resolveContentForClassPush(
+    ctx: TenantCtx,
+    contentId: string,
+  ): Promise<
+    | { status: 'not_found' }
+    | { status: 'invalid_channel'; channel: ContentChannel }
+    | { status: 'ok'; card: ContentCard }
+  > {
+    const row = await this.repo.findContent(ctx, contentId);
+    if (!row || row.status !== 'published') {
+      return { status: 'not_found' };
+    }
+    if (row.channel === 'parent' || row.channel === 'teacher') {
+      return { status: 'invalid_channel', channel: row.channel };
+    }
+    const discoveryMap = await this.repo.loadDiscoveryMap([row.id]);
+    return {
+      status: 'ok',
+      card: projectContentCard(row, { discovery: discoveryMap.get(row.id) }),
+    };
+  }
+
+  /** 供阶段九 classPushList / homeGet.from_teacher 解析已发布学生可见内容卡片 */
+  async getPublishedClassPushCard(
+    ctx: TenantCtx,
+    contentId: string,
+    studentViewer?: DirectoryUserRow,
+  ): Promise<ContentCard | null> {
+    const row = await this.repo.findContent(ctx, contentId);
+    if (!row || row.status !== 'published' || row.channel === 'parent' || row.channel === 'teacher') {
+      return null;
+    }
+    const [userSets, discoveryMap] = await Promise.all([
+      studentViewer ? this.repo.getUserInteractionSets(ctx, studentViewer.id) : Promise.resolve(undefined),
+      this.repo.loadDiscoveryMap([row.id]),
+    ]);
+    return projectContentCard(row, {
+      discovery: discoveryMap.get(row.id),
+      userSets,
+    });
+  }
+
+  /** 供阶段九 classPushList 统计班级学生完读人数 */
+  async countCompletedByUsers(ctx: TenantCtx, contentId: string, userIds: string[]): Promise<number> {
+    return this.repo.countCompletedByUsers(ctx, contentId, userIds);
+  }
+
   /** 供未迁移学习计划 planStepDone 关联内容联动完读 */
   async markCompletedInternal(ctx: TenantCtx, userId: string, contentId: string): Promise<void> {
     const row = await this.repo.findContent(ctx, contentId);
