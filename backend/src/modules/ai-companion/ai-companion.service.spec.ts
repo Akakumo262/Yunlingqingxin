@@ -22,6 +22,7 @@ import {
   AiCompanionService,
   InputNormalizerAndCrisisGuard,
   LLMProviderAdapter,
+  MAX_LLM_TIMEOUT_MS,
   MedicalDiagnosisPostFilter,
   OutboundPiiScrubber,
   PublishedKnowledgeRetriever,
@@ -94,6 +95,13 @@ test('ARCH-04 four defense lines enforce crisis short-circuit, PII scrubbing, do
   let llmCalls = 0;
   const capturedOutboundPrompts: string[] = [];
   const crisisTriggers: Array<{ studentId: string; reason: string }> = [];
+
+  // 验证微信云托管网关预算保护：LLMProviderAdapter 超时硬上限 <= 12000ms
+  assert.equal(MAX_LLM_TIMEOUT_MS, 12_000);
+  const clampedAdapter = new LLMProviderAdapter({ timeoutMs: 45_000 }) as unknown as { timeoutMs: number };
+  assert.equal(clampedAdapter.timeoutMs, 12_000);
+  const defaultAdapter = new LLMProviderAdapter() as unknown as { timeoutMs: number };
+  assert.ok(defaultAdapter.timeoutMs <= 12_000);
 
   const spyLlm = new LLMProviderAdapter({
     provider: 'deepseek',

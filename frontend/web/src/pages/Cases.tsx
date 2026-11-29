@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { Button, Drawer, Form, Input, Modal, Segmented, Select, Spin, Switch, Table } from 'antd';
 import { AccessGrant, CASE_TRANSITIONS, CaseDetail, CaseStatus, CaseSummary, Institution, InterventionType, Page, Role, Routes, SupportPlan } from '@yunling/contracts';
 import { api } from '@/api/client';
@@ -24,7 +24,7 @@ function CaseDrawer({ id, onClose }: { id: string | null; onClose: () => void })
   const [planForm] = Form.useForm<SupportPlan>();
   const [form] = Form.useForm();
 
-  const update = useAct((body: object) => api(Routes.caseUpdate, { params: { id: id! }, body }), ['cases', 'alerts'], '已更新');
+  const update = useAct((body: object) => api(Routes.caseUpdate, { params: { id: id! }, ifMatch: (c as { version?: number } | undefined)?.version, body }), ['cases', 'alerts'], '已更新');
   const add = useAct(() => api(Routes.caseIntervention, { params: { id: id! }, body: { type: kind, note } }), ['cases'], '已记入时间线');
   const refer = useAct((body: object) => api(Routes.caseRefer, { params: { id: id! }, body }), ['cases', 'referrals'], '转介已发出，对方会在 48 小时内确认');
   const can = (s: CaseStatus) => !!c && isPsy && CASE_TRANSITIONS[c.status].includes(s);
@@ -129,19 +129,21 @@ function CaseDrawer({ id, onClose }: { id: string | null; onClose: () => void })
 export default function Cases() {
   const [status, setStatus] = useState<CaseStatus | ''>('');
   const [id, setId] = useState<string | null>(null);
-  const nav = useNavigate();
   const [sp, setSp] = useSearchParams();
   const roles = useAuth((s) => s.me)!.roles;
   const canOpen = roles.some((r) => (Routes.caseGet.roles as Role[]).includes(r));
   const canGlass = roles.includes(Role.schoolLeader);
+  const grants = useGet<AccessGrant[]>(['grants'], Routes.accessGrantList, undefined, canGlass);
+  const grantedIds = new Set((grants.data ?? []).filter((g) => Date.parse(g.expires_at) > Date.now()).map((g) => g.case_id));
+  const canOpenCase = (caseId: string) => canOpen || grantedIds.has(caseId);
   const [glass, setGlass] = useState<CaseSummary | null>(null);
   const [why, setWhy] = useState('');
   const [mins, setMins] = useState(60);
-  const breakGlass = useAct(() => api<AccessGrant>(Routes.breakGlass, { params: { id: glass!.id }, body: { reason: why, minutes: mins } }), ['grants'], '已开通，到时间自动收回。审计员会收到通知并在事后复核');
+  const breakGlass = useAct(() => api<AccessGrant>(Routes.breakGlass, { params: { id: glass!.id }, body: { reason: why, minutes: mins } }), ['grants', 'cases'], '已开通，到时间自动收回。审计员会收到通知并在事后复核');
   useEffect(() => {
     const open = sp.get('open');
-    if (open && canOpen) (setId(open), setSp({}, { replace: true }));
-  }, [sp, canOpen, setSp]);
+    if (open && (canOpen || grantedIds.has(open))) (setId(open), setSp({}, { replace: true }));
+  }, [sp, canOpen, grantedIds, setSp]);
   const { data, isLoading } = useGet<Page<CaseSummary>>(['cases', 'list', status], Routes.caseList, { query: { status } });
 
   return (
@@ -151,7 +153,7 @@ export default function Cases() {
       </PageHead>
       <Sheet>
         <Table<CaseSummary> rowKey="id" loading={isLoading} dataSource={data?.items} pagination={false} locale={{ emptyText: <Empty title="这里还没有个案" hint="在“今日待办”里确认提醒后，可以为同学建立个案。" /> }}
-          onRow={(r) => ({ onClick: () => canOpen && setId(r.id), style: { cursor: canOpen ? 'pointer' : 'default' } })}
+          onRow={(r) => ({ onClick: () => canOpenCase(r.id) && setId(r.id), style: { cursor: canOpenCase(r.id) ? 'pointer' : 'default' } })}
           columns={[
             { title: '案件号', dataIndex: 'case_no', render: (v) => <span className="num">{v}</span> },
             { title: '同学', render: (_, r) => <><b>{r.student.name}</b> <span className="faint">{r.student.class_name}</span></> },
@@ -159,13 +161,13 @@ export default function Cases() {
             { title: '状态', dataIndex: 'status', render: (v: CaseStatus) => <span className={`pill ${STATUS[v].cls}`}>{STATUS[v].text}</span> },
             { title: '主责', dataIndex: 'owner_name' },
             { title: '最近更新', dataIndex: 'updated_at', render: fmtTime },
-            ...(canGlass ? [{ title: '', render: (_: unknown, r: CaseSummary) => (r.level === 'L2' || r.level === 'L3') && <Button size="small" onClick={() => (setWhy(''), setGlass(r))}>紧急访问</Button> }] : []),
+            ...(canGlass ? [{ title: '', render: (_: unknown, r: CaseSummary) => grantedIds.has(r.id) ? <Button size="small" type="link" onClick={(e) => { e.stopPropagation(); setId(r.id); }}>查看详情</Button> : (r.level === 'L2' || r.level === 'L3') && <Button size="small" onClick={(e) => { e.stopPropagation(); setWhy(''); setGlass(r); }}>紧急访问</Button> }] : []),
           ]} />
         {canGlass && <p className="faint" style={{ fontSize: 12, marginTop: 12 }}>校领导平时只看到案件号和状态。确有紧急情况需要了解详情时，可以发起紧急访问：写明理由、限时、事后复核。</p>}
       </Sheet>
       <CaseDrawer id={id} onClose={() => setId(null)} />
       <Modal open={!!glass} title={`紧急访问 ${glass?.case_no ?? ''}`} okText="确认发起" cancelText="取消" confirmLoading={breakGlass.isPending} okButtonProps={{ disabled: why.trim().length < 20, danger: true }}
-        onCancel={() => setGlass(null)} onOk={() => breakGlass.mutate(undefined, { onSuccess: () => (setGlass(null), nav('/grants')) })}>
+        onCancel={() => setGlass(null)} onOk={() => { const targetId = glass!.id; breakGlass.mutate(undefined, { onSuccess: () => (setGlass(null), setId(targetId)) }); }}>
         <p className="muted" style={{ marginBottom: 12 }}>这次访问会被完整记录，并立刻通知审计员。只在确实需要了解详情才能保护学生安全的时候使用。</p>
         <Input.TextArea rows={3} value={why} maxLength={300} showCount onChange={(e) => setWhy(e.target.value)} placeholder="写明为什么现在必须看（不少于 20 个字）。比如：学生今晚未返校，需要了解已有的支持安排以便联系家长和心理教师。" />
         <div style={{ marginTop: 14 }}><span className="muted" style={{ marginRight: 12 }}>开通多久</span><Segmented value={mins} onChange={(v) => setMins(v as number)} options={[{ value: 30, label: '30 分钟' }, { value: 60, label: '60 分钟' }, { value: 120, label: '120 分钟' }]} /></div>

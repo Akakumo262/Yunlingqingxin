@@ -30,7 +30,7 @@ export default function Index() {
   const [main, sub] = tab.split(':');
 
   useDidShow(() => {
-    if (!session.me) return void Taro.reLaunch({ url: '/pages/login/index' });
+    if (!session.me || !session.activated) return void Taro.reLaunch({ url: '/pages/login/index' });
     if (session.me.roles.includes(Role.guardian)) return void Taro.reLaunch({ url: '/pages/parent/index' });
     setReady(true);
     setBig(session.bigType);

@@ -13,6 +13,9 @@
     "dev:api": "npm run build:contracts && npm run dev -w @yunling/backend",
     "dev:web": "npm run dev -w @yunling/web",
     "dev:miniapp": "npm run build:contracts && npm --prefix frontend/miniapp run dev:h5",
+    "build:weapp": "npm run build:contracts && npm --prefix frontend/miniapp run build:weapp",
+    "test:miniapp": "npm run build:contracts && npm --prefix frontend/miniapp run test:transport",
+    "smoke:portals": "npm run build:contracts && npm --prefix frontend/miniapp run test:transport && npm run build -w @yunling/backend && npm run smoke:portals -w @yunling/backend",
     "build": "npm run build:contracts && npm run build -w @yunling/backend && npm run build -w @yunling/web",
     "mock": "npm run build:contracts && npm run mock -w @yunling/contracts",
     "accept": "npm run build:contracts && npm run accept -w @yunling/contracts"

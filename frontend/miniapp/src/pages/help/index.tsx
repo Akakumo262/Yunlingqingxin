@@ -47,7 +47,7 @@ export default function Help() {
   };
   const book = () => slot && api<Appointment>(Routes.appointmentCreate, { body: { slot_id: slot, topic, note: note.trim() || undefined } })
     .then(() => (setBooking(false), setSlot(''), setNote(''), load(), Taro.showToast({ title: '约好了，等老师确认', icon: 'none' }))).catch((e) => (fail(e), load()));
-  const cancelAppt = (a: Appointment) => Taro.showModal({ title: '取消这次预约？', confirmText: '取消预约', cancelText: '不取消' }).then((r) => { if (r.confirm) api(Routes.appointmentCancel, { params: { id: a.id } }).then(load).catch(fail); });
+  const cancelAppt = (a: Appointment) => Taro.showModal({ title: '取消这次预约？', confirmText: '取消预约', cancelText: '不取消' }).then((r) => { if (r.confirm) api(Routes.appointmentCancel, { params: { id: a.id }, ifMatch: (a as { version?: number }).version }).then(load).catch(fail); });
 
   const days = [...new Set(slots.map((s) => s.date))];
   const active = appts.filter((a) => a.status === 'pending' || a.status === 'confirmed');

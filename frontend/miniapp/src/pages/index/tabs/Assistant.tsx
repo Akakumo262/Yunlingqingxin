@@ -43,6 +43,8 @@ export default function Assistant({ ask }: { ask?: string }) {
       setMsgs((m) => [...m, { from: 'ai', text: res.answer, res }]);
       setTimeout(() => Taro.pageScrollTo({ scrollTop: 99999, duration: 200 }), 80);
     } catch (e) {
+      setMsgs((m) => m.slice(0, -1));
+      setText(q);
       fail(e);
     } finally {
       setBusy(false);

@@ -10,7 +10,7 @@ const REASON: Record<(typeof REPORT_REASONS)[number], string> = { bullying: '欺
 /** P-36 成长圈审核：先审后发的新帖与被举报的帖子 */
 export default function Moderation() {
   const { data } = useGet<Page<ModerationItem>>(['moderation'], Routes.moderationQueue);
-  const act = useAct((v: { id: string; action: ModerateAction }) => api(Routes.postModerate, { params: { id: v.id }, body: { action: v.action } }), ['moderation'], '已处理');
+  const act = useAct((v: { id: string; version?: number; action: ModerateAction }) => api(Routes.postModerate, { params: { id: v.id }, ifMatch: v.version, body: { action: v.action } }), ['moderation'], '已处理');
   const items = data?.items ?? [];
 
   return (
@@ -29,8 +29,8 @@ export default function Moderation() {
               <p style={{ marginTop: 6 }}>{post.content}</p>
             </div>
             <div className="row-actions">
-              <Button type="primary" onClick={() => act.mutate({ id: post.id, action: 'approve' })}>{why === 'reported' ? '没有问题' : '通过'}</Button>
-              <Button danger onClick={() => act.mutate({ id: post.id, action: why === 'reported' ? 'remove' : 'reject' })}>{why === 'reported' ? '删除' : '退回'}</Button>
+              <Button type="primary" onClick={() => act.mutate({ id: post.id, version: (post as { version?: number }).version, action: 'approve' })}>{why === 'reported' ? '没有问题' : '通过'}</Button>
+              <Button danger onClick={() => act.mutate({ id: post.id, version: (post as { version?: number }).version, action: why === 'reported' ? 'remove' : 'reject' })}>{why === 'reported' ? '删除' : '退回'}</Button>
             </div>
           </div>
         ))}

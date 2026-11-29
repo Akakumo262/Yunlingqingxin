@@ -15,7 +15,7 @@ export default function Notes() {
   const [text, setText] = useState('');
   const load = () => api<HomeNote[]>(Routes.noteList).then(setNotes).catch(fail);
   useDidShow(load);
-  const reply = (id: string) => text.trim() && api(Routes.noteReply, { params: { id }, body: { text: text.trim() } }).then(() => (setText(''), setReplying(null), load(), Taro.showToast({ title: '已经回给老师了', icon: 'none' }))).catch(fail);
+  const reply = (n: HomeNote) => text.trim() && api(Routes.noteReply, { params: { id: n.id }, ifMatch: (n as { version?: number }).version, body: { text: text.trim() } }).then(() => (setText(''), setReplying(null), load(), Taro.showToast({ title: '已经回给老师了', icon: 'none' }))).catch(fail);
 
   return (
     <View className="page">
@@ -33,7 +33,7 @@ export default function Notes() {
               <View className="mt12">
                 <View>{QUICK.map((q) => <Text key={q} className="chip" onClick={() => setText(q)}>{q}</Text>)}</View>
                 <Textarea className="area" style={{ minHeight: px('70px') }} value={text} maxlength={300} placeholder="回一两句" onInput={(e) => setText(e.detail.value)} />
-                <View className={`btn mt12${text.trim() ? '' : ' btn--off'}`} onClick={() => reply(n.id)}>回给老师</View>
+                <View className={`btn mt12${text.trim() ? '' : ' btn--off'}`} onClick={() => reply(n)}>回给老师</View>
               </View>
             ) : (
               <View className="btn btn--ghost mt12" onClick={() => (setReplying(n.id), setText(''))}>回一句</View>

@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": ".",
+    "outDir": "dist/test",
+    "typeRoots": ["node_modules/@types", "../../node_modules/@types"],
+    "paths": {
+      "@/*": ["src/*"],
+      "@yunling/contracts": ["../../contracts/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/services/transport.ts", "test/**/*.spec.ts"]
+}

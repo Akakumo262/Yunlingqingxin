@@ -1,4 +1,5 @@
 import { Button } from 'antd';
+import { useNavigate } from 'react-router-dom';
 import { AccessGrant, Role, Routes } from '@yunling/contracts';
 import { api } from '@/api/client';
 import { useAct, useGet } from '@/api/hooks';
@@ -7,9 +8,12 @@ import { Empty, PageHead, Sheet, Stat, fmtTime } from '@/components/ui';
 
 /** 紧急访问：紧急情况下临时看一个不归自己管的个案。到时间自动收回，事后必须有人复核。 */
 export default function Grants() {
-  const isAuditor = useAuth((s) => s.me)!.roles.includes(Role.auditor);
+  const nav = useNavigate();
+  const roles = useAuth((s) => s.me)!.roles;
+  const isAuditor = roles.includes(Role.auditor);
+  const isLeader = roles.includes(Role.schoolLeader);
   const { data } = useGet<AccessGrant[]>(['grants'], Routes.accessGrantList);
-  const review = useAct((id: string) => api(Routes.accessGrantReview, { params: { id } }), ['grants'], '已复核');
+  const review = useAct((g: AccessGrant) => api(Routes.accessGrantReview, { params: { id: g.id }, ifMatch: (g as { version?: number }).version }), ['grants'], '已复核');
   const list = data ?? [], now = Date.now();
 
   return (
@@ -32,7 +36,10 @@ export default function Grants() {
                 <small style={{ color: 'var(--ink)' }}>{g.reason}</small>
                 <small className="faint">{fmtTime(g.created_at)} 开始 · {fmtTime(g.expires_at)} {live ? '自动收回' : '已自动收回'}</small>
               </div>
-              {g.reviewed ? <span className="pill ok">{g.reviewed_by} 已复核</span> : isAuditor ? <Button type="primary" loading={review.isPending && review.variables === g.id} onClick={() => review.mutate(g.id)}>复核通过</Button> : <span className="pill wait">等待审计复核</span>}
+              <div className="row-actions">
+                {live && isLeader && <Button size="small" onClick={() => nav(`/cases?open=${g.case_id}`)}>查看个案</Button>}
+                {g.reviewed ? <span className="pill ok">{g.reviewed_by} 已复核</span> : isAuditor ? <Button type="primary" loading={review.isPending && review.variables?.id === g.id} onClick={() => review.mutate(g)}>复核通过</Button> : <span className="pill wait">等待审计复核</span>}
+              </div>
             </div>
           );
         })}

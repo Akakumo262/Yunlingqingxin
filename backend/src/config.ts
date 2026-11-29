@@ -50,8 +50,11 @@ export function validateRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
   if (env.NODE_ENV === 'production' && !env.DATABASE_URL) {
     throw new Error('DATABASE_URL must be configured in production');
   }
+  const rawPort = env.PORT?.trim();
+  const parsedPort = rawPort ? Number(rawPort) : PORTS.api;
+  const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : PORTS.api;
   return {
-    port: Number(env.PORT ?? PORTS.api),
+    port,
     jwtSecret,
     accessTtlSec: 15 * 60,
     refreshTtlSec: 7 * 24 * 3600,
