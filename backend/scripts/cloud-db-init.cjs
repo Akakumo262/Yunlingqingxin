@@ -82,7 +82,10 @@ function listMigrationFiles(migrationsDir) {
     .filter((name) => /^\d{4}_.*\.sql$/.test(name))
     .sort()
     .map((file) => {
-      const raw = fs.readFileSync(path.join(migrationsDir, file), 'utf8').replace(/^\uFEFF/, '');
+      const raw = fs
+        .readFileSync(path.join(migrationsDir, file), 'utf8')
+        .replace(/^\uFEFF/, '')
+        .replace(/\r\n/g, '\n');
       const checksum = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
       return { file, raw, checksum };
     });
@@ -279,10 +282,14 @@ async function main() {
 
         let newlyApplied = 0;
         let skipped = 0;
+        let cascadeReplay = false;
         for (const m of migrations) {
-          if (applied.get(m.file) === m.checksum) {
+          if (!cascadeReplay && applied.get(m.file) === m.checksum) {
             skipped += 1;
             continue;
+          }
+          if (applied.has(m.file) && applied.get(m.file) !== m.checksum) {
+            cascadeReplay = true;
           }
           await client.query('BEGIN');
           try {

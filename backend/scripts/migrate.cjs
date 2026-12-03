@@ -43,12 +43,19 @@ const pool = new Pool(buildPgPoolConfig(url));
 
     let newlyApplied = 0;
     let skipped = 0;
+    let cascadeReplay = false;
     for (const file of files) {
-      const raw = fs.readFileSync(path.join(migrationsDir, file), 'utf8').replace(/^\uFEFF/, '');
+      const raw = fs
+        .readFileSync(path.join(migrationsDir, file), 'utf8')
+        .replace(/^\uFEFF/, '')
+        .replace(/\r\n/g, '\n');
       const checksum = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
-      if (applied.get(file) === checksum) {
+      if (!cascadeReplay && applied.get(file) === checksum) {
         skipped += 1;
         continue;
+      }
+      if (applied.has(file) && applied.get(file) !== checksum) {
+        cascadeReplay = true;
       }
       await client.query('BEGIN');
       try {
