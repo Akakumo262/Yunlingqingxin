@@ -53,14 +53,18 @@ export function validateRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
   const rawPort = env.PORT?.trim();
   const parsedPort = rawPort ? Number(rawPort) : PORTS.api;
   const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : PORTS.api;
+  const host = env.HOST?.trim() || '0.0.0.0';
+  const trustProxy = env.TRUST_PROXY === 'true' || env.TRUST_PROXY === '1' || env.NODE_ENV === 'production';
   return {
+    host,
     port,
+    trustProxy,
     jwtSecret,
     accessTtlSec: 15 * 60,
     refreshTtlSec: 7 * 24 * 3600,
     databaseUrl: env.DATABASE_URL,
     dataEncryptionKey,
-    corsOrigins: (env.CORS_ORIGINS ?? `http://localhost:${PORTS.web},http://localhost:${PORTS.miniappH5}`).split(','),
+    corsOrigins: (env.CORS_ORIGINS ?? `http://localhost:${PORTS.web},http://localhost:${PORTS.miniappH5}`).split(',').map((s) => s.trim()).filter(Boolean),
     enableDevLogin: env.ENABLE_DEV_LOGIN !== 'false' && env.NODE_ENV !== 'production',
   };
 }

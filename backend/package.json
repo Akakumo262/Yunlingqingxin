@@ -7,6 +7,7 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "migrate": "node scripts/migrate.cjs",
+    "db:cloud-init": "node scripts/cloud-db-init.cjs",
     "seed:content": "node scripts/seed-content-sources.cjs",
     "import:content": "node scripts/import-content.cjs",
     "reset": "node scripts/reset-runtime.cjs",

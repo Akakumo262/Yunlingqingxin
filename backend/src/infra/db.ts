@@ -1,11 +1,35 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { Kysely, PostgresDialect, Transaction, sql } from 'kysely';
-import { Pool, type PoolClient } from 'pg';
+import { Pool, type PoolClient, type PoolConfig } from 'pg';
 
 /** Kysely 类型在迁移阶段由 kysely-codegen 生成。 */
 export type Db = Kysely<any>;
 
+export function buildPgPoolConfig(
+  connectionString: string,
+  extra: Omit<PoolConfig, 'connectionString'> = {},
+  env: NodeJS.ProcessEnv = process.env,
+): PoolConfig {
+  const cfg: PoolConfig = { connectionString, ...extra };
+  const mode = (env.DATABASE_SSL ?? '').trim().toLowerCase();
+  const inlineCa = env.DATABASE_SSL_CA ? env.DATABASE_SSL_CA.replace(/\\n/g, '\n').trim() : '';
+  const caFile = (env.DATABASE_SSL_CA_FILE ?? '').trim();
+  const ca = inlineCa || (caFile && existsSync(caFile) ? readFileSync(caFile, 'utf8') : undefined);
+
+  if (mode === 'disable' || mode === 'false' || mode === '0') {
+    cfg.ssl = false;
+  } else if (mode === 'verify-full') {
+    cfg.ssl = ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true };
+  } else if (mode === 'require' || mode === 'true' || mode === '1') {
+    cfg.ssl = ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: false };
+  } else if (ca) {
+    cfg.ssl = { rejectUnauthorized: true, ca };
+  }
+  return cfg;
+}
+
 export function createDb(url: string): Db {
-  return new Kysely<any>({ dialect: new PostgresDialect({ pool: new Pool({ connectionString: url, max: 10 }) }) });
+  return new Kysely<any>({ dialect: new PostgresDialect({ pool: new Pool(buildPgPoolConfig(url, { max: 10 })) }) });
 }
 
 export interface TenantCtx {

@@ -265,7 +265,10 @@ BEGIN
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped
-    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+    WHERE (
+            n.nspname IN ('iam', 'org', 'asm', 'rsk', 'col', 'cnt', 'com', 'ai', 'aud', 'app_runtime')
+            OR (n.nspname NOT IN ('pg_catalog', 'information_schema', 'public') AND n.nspname NOT LIKE 'pg_%' AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user))
+          )
       AND c.relkind IN ('r', 'p')
   LOOP
     IF NOT t.relispartition AND NOT EXISTS (

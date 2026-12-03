@@ -15,6 +15,7 @@ import {
 } from '@yunling/contracts';
 import { z } from 'zod';
 import { config } from '../config';
+import { buildPgPoolConfig } from './db';
 import { AuditService } from '../common/audit';
 import { verifyAccessToken, type AuthTokenClaims, type AuthUser } from '../common/auth';
 import { CryptoEnvelopeService } from '../common/crypto-envelope';
@@ -224,7 +225,7 @@ export class RuntimeService implements OnModuleDestroy {
   private readonly ready: Promise<void>;
 
   constructor() {
-    this.pool = config.databaseUrl ? new Pool({ connectionString: config.databaseUrl, max: 10 }) : null;
+    this.pool = config.databaseUrl ? new Pool(buildPgPoolConfig(config.databaseUrl, { max: 10 })) : null;
     this.crypto = new CryptoEnvelopeService(config.dataEncryptionKey);
     this.audit = new AuditService(this.pool, this.crypto);
     this.directory = new DirectoryRepository(this.pool, this.crypto);

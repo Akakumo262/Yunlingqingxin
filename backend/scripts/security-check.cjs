@@ -1,16 +1,18 @@
 require('./load-env.cjs');
 const assert = require('node:assert/strict');
 const { Pool } = require('pg');
+const { buildPgPoolConfig } = require('./pg-ssl.cjs');
 
 const appUrl = process.env.DATABASE_URL;
-const ownerUrl = process.env.MIGRATE_DATABASE_URL || process.env.DATABASE_URL;
+const ownerUrl = process.env.MIGRATE_DATABASE_URL || process.env.DATABASE_MIGRATION_URL || process.env.DATABASE_URL;
+const expectedAppRole = process.env.YUNLING_APP_ROLE || 'yunling_app';
 if (!appUrl) {
   console.error('缺少 DATABASE_URL（必须使用非属主账号 yunling_app 进行真库安全核验）');
   process.exit(1);
 }
 
-const appPool = new Pool({ connectionString: appUrl });
-const ownerPool = new Pool({ connectionString: ownerUrl });
+const appPool = new Pool(buildPgPoolConfig(appUrl));
+const ownerPool = new Pool(buildPgPoolConfig(ownerUrl));
 
 async function expectPgDenied(fn, label) {
   let failed = false;
@@ -36,11 +38,43 @@ async function expectPgDenied(fn, label) {
     `);
     const role = roleRes.rows[0];
     assert.ok(role, '无法读取当前数据库角色');
-    assert.equal(role.current_user, 'yunling_app', `DATABASE_URL 必须以 yunling_app 连接，实际为 ${role.current_user}`);
+    assert.equal(role.current_user, expectedAppRole, `DATABASE_URL 必须以 ${expectedAppRole} 连接，实际为 ${role.current_user}`);
     assert.equal(role.rolsuper, false, 'yunling_app 严禁拥有 SUPERUSER 权限');
     assert.equal(role.rolbypassrls, false, 'yunling_app 严禁拥有 BYPASSRLS 权限');
 
-    // 2. 遍历全库所有带 tenant_id 的基表/分区表 + iam.tenant + aud.audit_event_default，断言 ENABLE + FORCE RLS 与 NULLIF 策略
+    const schemaCreateRes = await ownerPool.query(
+      `SELECT nspname
+       FROM pg_namespace
+       WHERE nspname IN ('public', 'iam', 'org', 'asm', 'rsk', 'col', 'cnt', 'com', 'ai', 'aud', 'app_runtime')
+         AND has_schema_privilege($1, oid, 'CREATE')`,
+      [expectedAppRole],
+    );
+    assert.equal(
+      schemaCreateRes.rowCount,
+      0,
+      `${expectedAppRole} 严禁拥有业务或 public Schema 的 CREATE 权限（防 SECURITY DEFINER 路径劫持）：${JSON.stringify(schemaCreateRes.rows)}`,
+    );
+
+    const migCountRes = await appPool.query(`SELECT app_runtime.get_applied_migration_count() AS cnt`);
+    assert.ok(
+      Number(migCountRes.rows[0]?.cnt) >= 18,
+      `SECURITY DEFINER 函数 get_applied_migration_count() 返回异常：${migCountRes.rows[0]?.cnt}`,
+    );
+
+    const strayPublicTenantTables = await ownerPool.query(`
+      SELECT c.relname AS table_name
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped
+      WHERE n.nspname = 'public'
+        AND c.relkind IN ('r', 'p')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e'
+        )
+    `);
+    assert.equal(strayPublicTenantTables.rowCount, 0, `public schema 严禁存放业务租户表：${JSON.stringify(strayPublicTenantTables.rows)}`);
+
+    // 2. 遍历全库 10 个业务 Schema（及当前属主名下历史兼容 Schema，排除腾讯云内部非属主扩展 Schema）所有带 tenant_id 的基表/分区表 + iam.tenant + aud.audit_event_default，断言 ENABLE + FORCE RLS 与 NULLIF 策略
     const tablesRes = await ownerPool.query(`
       SELECT n.nspname AS schema_name,
              c.relname AS table_name,
@@ -54,7 +88,10 @@ async function expectPgDenied(fn, label) {
              ) AS has_tenant_col
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+      WHERE (
+              n.nspname IN ('iam', 'org', 'asm', 'rsk', 'col', 'cnt', 'com', 'ai', 'aud', 'app_runtime')
+              OR (n.nspname NOT IN ('pg_catalog', 'information_schema', 'public') AND n.nspname NOT LIKE 'pg_%' AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user))
+            )
         AND c.relkind IN ('r', 'p')
         AND (
           EXISTS (
@@ -738,9 +775,20 @@ async function expectPgDenied(fn, label) {
     await expectPgDenied(() => appPool.query(`UPDATE cnt.content_discovery SET source_verified = true`), 'UPDATE cnt.content_discovery');
     await expectPgDenied(() => appPool.query(`DELETE FROM cnt.content_discovery`), 'DELETE cnt.content_discovery');
 
-    // 6. 校验已存在的 refresh_tokens 哈希格式合法
-    const rtCheck = await ownerPool.query(`SELECT 1 FROM app_runtime.refresh_tokens WHERE token_hash !~ '^[0-9a-f]{64}$' LIMIT 1`);
-    assert.equal(rtCheck.rowCount, 0, 'refresh_tokens 必须保存 SHA-256 十六进制哈希');
+    // 6. 校验已存在的 refresh_tokens 哈希格式合法（兼容非 BYPASSRLS 托管管理员按 tenant_registry 逐租户核验）
+    const rtClient = await ownerPool.connect();
+    try {
+      await rtClient.query('BEGIN');
+      const tenantsRes = await rtClient.query(`SELECT tenant_code FROM app_runtime.tenant_registry ORDER BY 1`);
+      for (const row of tenantsRes.rows) {
+        await rtClient.query(`SELECT set_config('app.tenant_id', $1, true)`, [row.tenant_code]);
+        const rtCheck = await rtClient.query(`SELECT 1 FROM app_runtime.refresh_tokens WHERE token_hash !~ '^[0-9a-f]{64}$' LIMIT 1`);
+        assert.equal(rtCheck.rowCount, 0, `租户 ${row.tenant_code} 的 refresh_tokens 必须保存 SHA-256 十六进制哈希`);
+      }
+      await rtClient.query('ROLLBACK');
+    } finally {
+      rtClient.release();
+    }
 
     console.log(`安全核验全部通过：共校验 ${tablesRes.rowCount} 张表 FORCE RLS + NULLIF 策略、非属主 yunling_app 跨租户隔离、零明文列、分区子表封锁与追加式审计不可篡改`);
   } finally {

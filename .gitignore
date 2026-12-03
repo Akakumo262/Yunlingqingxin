@@ -13,3 +13,6 @@ demo-assets/
 release/
 # 类型检查的增量缓存，每台电脑各自生成
 *.tsbuildinfo
+# 临时构建验证、本机演示 PID 状态与本地暂缓归档产物不得入库
+artifacts/
+deliverables/copyright-v1.0/

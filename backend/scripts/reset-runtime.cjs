@@ -2,9 +2,10 @@ require('./load-env.cjs');
 const crypto = require('node:crypto');
 const { Pool } = require('pg');
 const { fixtures } = require('@yunling/contracts/dist/mock');
+const { buildPgPoolConfig, resolveMigrateDatabaseUrl } = require('./pg-ssl.cjs');
 
-const url = process.env.MIGRATE_DATABASE_URL || process.env.DATABASE_URL;
-if (!url) throw new Error('缺少 MIGRATE_DATABASE_URL');
+const url = resolveMigrateDatabaseUrl();
+if (!url) throw new Error('缺少 MIGRATE_DATABASE_URL / DATABASE_MIGRATION_URL');
 
 const masterKey = process.env.DATA_ENCRYPTION_KEY || 'local-development-data-key-change-me';
 
@@ -33,7 +34,7 @@ function hashPassword(password) {
   return `scrypt$${salt.toString('base64')}$${derived.toString('base64')}`;
 }
 
-const pool = new Pool({ connectionString: url });
+const pool = new Pool(buildPgPoolConfig(url));
 
 (async () => {
   const client = await pool.connect();

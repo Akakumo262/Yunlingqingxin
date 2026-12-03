@@ -1,0 +1,45 @@
+# ── 敏感环境变量与私钥（绝对禁止进入构建上下文或镜像层） ──
+.env
+.env.*
+backend/.env
+backend/.env.*
+project.private.config.json
+*.pem
+*.key
+*.crt
+
+# ── 依赖、构建产物与缓存 ──
+node_modules
+**/node_modules
+dist
+**/dist
+.swc
+.temp
+*.tsbuildinfo
+npm-debug.log*
+*.log
+
+# ── 版本控制、编辑器与代理工作目录 ──
+.git
+.gitignore
+.gitattributes
+.claude
+.vscode
+.idea
+.DS_Store
+
+# ── 前端工程、文档、测试、工具脚本与演示素材（后端容器运行完全不依赖） ──
+frontend
+artifacts
+deliverables
+demo-assets
+docs
+tools
+scripts
+test
+**/test
+**/*.spec.ts
+**/*.test.ts
+*.md
+**/*.md
+docker-compose.yml
