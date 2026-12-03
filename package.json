@@ -23,7 +23,9 @@
     "build": "npm run build:contracts && npm run build -w @yunling/backend && npm run build -w @yunling/web",
     "mock": "npm run build:contracts && npm run mock -w @yunling/contracts",
     "accept": "npm run build:contracts && npm run accept -w @yunling/contracts",
-    "verify:docker": "node scripts/verify-dockerfile-static.cjs"
+    "verify:docker": "node scripts/verify-dockerfile-static.cjs",
+    "demo:start": "node scripts/start-local-demo.cjs",
+    "demo:stop": "node scripts/stop-local-demo.cjs"
   },
   "engines": {
     "node": ">=22"
